@@ -171,6 +171,17 @@ def test_holds_survive_a_server_restart_with_the_fake_provider(tmp_path):
     second.state.engine.dispose()
 
 
+def test_percent_encoded_database_url_names_one_folder(tmp_path, monkeypatch):
+    """SQLAlchemy decodes "my%20data", our own path handling did not: it made a second folder,
+    literally called "my%20data", and put the fake provider's file there."""
+    monkeypatch.chdir(tmp_path)
+    app = create_app(Settings(database_url="sqlite:///my%20data/a.db", payment_provider="fake"))
+    app.state.engine.dispose()
+    app.state.provider.close()
+    assert [p.name for p in tmp_path.iterdir()] == ["my data"]
+    assert (tmp_path / "my data" / "a.db.fake-provider").exists()
+
+
 # ------------------------------------------------------------------ timeouts without a client retry
 def test_running_server_finishes_an_approval_that_timed_out(world):
     """Approve, capture and void have no idempotency key to retry with. After a timeout they

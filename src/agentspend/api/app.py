@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from agentspend import __version__
 from agentspend.config import Settings, get_settings
 from agentspend.core import idempotency as idem
-from agentspend.db import init_db, make_engine, make_session_factory, utcnow
+from agentspend.db import init_db, make_engine, make_session_factory, sqlite_file, utcnow
 from agentspend.payments.provider import (
     FakeProvider,
     PaymentProvider,
@@ -39,9 +39,8 @@ def build_provider(settings: Settings) -> PaymentProvider:
         if not settings.stripe_secret_key:
             raise RuntimeError("AGENTSPEND_PAYMENT_PROVIDER=stripe but STRIPE_SECRET_KEY is empty")
         return StripeProvider(settings.stripe_secret_key)
-    db = settings.database_url.removeprefix("sqlite:///")
-    in_file = db != settings.database_url and ":memory:" not in db
-    return FakeProvider(f"{db}.fake-provider" if in_file else ":memory:")
+    file = sqlite_file(settings.database_url)
+    return FakeProvider(f"{file}.fake-provider" if file else ":memory:")
 
 
 def create_app(

@@ -33,6 +33,7 @@ from sqlalchemy import (
     UniqueConstraint,
     create_engine,
     event,
+    make_url,
     text,
 )
 from sqlalchemy.engine import Connection, Dialect, Engine
@@ -218,9 +219,18 @@ def _install_append_only_triggers(conn: Connection) -> None:
             )
 
 
+def sqlite_file(database_url: str) -> str | None:
+    """The file SQLAlchemy will open, or None if there is none. Let SQLAlchemy parse the URL:
+    it decodes "%20" and drops "?options", and cutting the text ourselves would not."""
+    url = make_url(database_url)
+    if url.get_backend_name() != "sqlite" or url.database in (None, "", ":memory:"):
+        return None
+    return url.database
+
+
 def make_engine(database_url: str) -> Engine:
-    if database_url.startswith("sqlite:///") and ":memory:" not in database_url:
-        Path(database_url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
+    if (file := sqlite_file(database_url)) is not None:
+        Path(file).parent.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, Any] = {}
     if database_url.startswith("sqlite"):
         kwargs["connect_args"] = {

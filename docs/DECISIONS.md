@@ -124,6 +124,7 @@ Format: number, date, status, context, decision, consequences. Add an entry for 
 - Date: 2026-12-22. Status: accepted (review).
 - `GET /v1/owner/audit` returned every owner's events. It now returns the caller's own, plus global kill switch events without saying who pressed it. `verify` still walks the shared chain.
 - Merchant ids in a mandate must exist in the registry. Blocking "Tesco" used to block nothing, because the id is `tesco`.
+- A percent-encoded database URL (`my%20data`) made a second folder with the literal name. `sqlite_file` now asks SQLAlchemy for the path.
 - Text that is not valid Unicode gets 422, not 500. Validation errors no longer echo the input.
 - `verify-audit` prints `head=NUMBER:HASH`. Note it down somewhere else and pass it back as `--anchor` to detect a cut tail or a full rewrite up to that event (extends D8).
 - `SqlLedger.balance` lets SQLite add up each side instead of loading every posting. Still derived, never stored; core still decides the sign.
