@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import Any
 
-from agentspend.core.policy import ActiveHours, Mandate, PriorSpend, RollingLimit
+from agentspend.core.policy import ActiveHours, Mandate, PriorSpend, RollingLimit, VelocityLimit
 from agentspend.db import MandateRow, PaymentAttempt
 from agentspend.money import Money
 from agentspend.schemas import MandateSpec, PaymentOut
@@ -17,6 +17,10 @@ def spec_to_rules(spec: MandateSpec) -> dict[str, Any]:
     data["rolling_limits"] = [
         {"cap_minor": r.cap_minor, "window_seconds": int(r.window.total_seconds())}
         for r in spec.rolling_limits
+    ]
+    data["velocity_limits"] = [
+        {"max_attempts": v.max_attempts, "window_seconds": int(v.window.total_seconds())}
+        for v in spec.velocity_limits
     ]
     return data
 
@@ -58,6 +62,10 @@ def row_to_mandate(row: MandateRow) -> Mandate:
         approval_threshold=money(r.get("approval_threshold_minor")),
         active_hours=hours,
         revoked=row.revoked,
+        velocity_limits=tuple(
+            VelocityLimit(int(x["max_attempts"]), timedelta(seconds=x["window_seconds"]))
+            for x in r.get("velocity_limits", [])
+        ),
     )
 
 

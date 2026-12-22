@@ -62,7 +62,11 @@ def create_app(
     app.state.provider = provider
     app.state.audit_factory = audit_factory
     app.state.payments = PaymentService(
-        sessions=sessions, provider=provider, audit_factory=audit_factory, now=now or utcnow
+        sessions=sessions,
+        provider=provider,
+        audit_factory=audit_factory,
+        now=now or utcnow,
+        require_funded_wallet=settings.require_funded_wallet,
     )
 
     app.include_router(routes_owner.router)

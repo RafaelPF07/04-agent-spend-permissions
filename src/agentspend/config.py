@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     stripe_secret_key: str = Field(default="", validation_alias="STRIPE_SECRET_KEY")
     stripe_webhook_secret: str = Field(default="", validation_alias="STRIPE_WEBHOOK_SECRET")
     default_currency: str = "GBP"
+    # Deny payments the owner's wallet cannot cover. Off means the owner is billed later.
+    require_funded_wallet: bool = True
     log_level: str = "INFO"
 
     @field_validator("stripe_secret_key")

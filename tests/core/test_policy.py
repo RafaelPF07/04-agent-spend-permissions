@@ -10,10 +10,13 @@ from agentspend.core.policy import (
     ActiveHours,
     Decision,
     Mandate,
+    PriorAttempt,
     PriorSpend,
     Reason,
     RollingLimit,
     SpendRequest,
+    VelocityLimit,
+    attempts_in_window,
     evaluate,
     find_overlap,
     select_mandate,
@@ -316,3 +319,47 @@ def test_every_rolling_limit_must_pass():
 def test_naive_request_time_rejected():
     with pytest.raises(ValueError):
         evaluate([mandate()], req(at=datetime(2026, 10, 21, 12)), [], kill_switch_on=False)
+
+
+# ------------------------------------------------------------------ velocity and wallet (M6)
+HOUR = timedelta(hours=1)
+
+
+def asked(minutes_ago, mid="md_1"):
+    return PriorAttempt(NOW - timedelta(minutes=minutes_ago), mid)
+
+
+def test_velocity_limit_counts_this_request_too():
+    m = mandate(velocity_limits=(VelocityLimit(3, HOUR),))
+    two, three = [asked(1), asked(59)], [asked(1), asked(2), asked(59)]
+    r = evaluate([m], req(100), [], kill_switch_on=False, attempts=two)
+    assert r.decision is Decision.APPROVE
+    r = evaluate([m], req(100), [], kill_switch_on=False, attempts=three)
+    assert r.reasons == (Reason.OVER_VELOCITY_LIMIT,)
+
+
+def test_velocity_window_is_half_open_and_per_mandate():
+    kw = dict(mandate_id="md_1", window_end=NOW, window=HOUR)
+    assert attempts_in_window([asked(60), asked(0), asked(5, "md_2")], **kw) == 1
+    with pytest.raises(ValueError):
+        attempts_in_window([], **{**kw, "window_end": datetime(2026, 1, 1)})
+
+
+def test_velocity_is_skipped_when_a_human_approves():
+    m = mandate(velocity_limits=(VelocityLimit(1, HOUR),))
+    r = evaluate([m], req(100), [], kill_switch_on=False, attempts=None)
+    assert r.decision is Decision.APPROVE
+    assert "SKIP velocity: not checked for approvals" in r.trace
+
+
+def test_wallet_balance_boundary():
+    r = evaluate([mandate()], req(850), [], kill_switch_on=False, available=GBP(850))
+    assert r.decision is Decision.APPROVE
+    r = evaluate([mandate()], req(850), [], kill_switch_on=False, available=GBP(849))
+    assert r.reasons == (Reason.INSUFFICIENT_FUNDS,)
+    assert "8.49" not in " ".join(r.trace)  # the agent must not learn the balance
+
+
+def test_insufficient_funds_beats_asking_a_human():
+    r = evaluate([mandate()], req(1800), [], kill_switch_on=False, available=GBP(0))
+    assert r.decision is Decision.DENY

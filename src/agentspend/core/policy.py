@@ -12,7 +12,8 @@ Design rules (see CLAUDE.md, "Domain primer > Mandate evaluation"):
 2. Fixed evaluation order, so the first reason reported is stable and explainable:
      kill switch -> amount sanity -> mandate lifecycle (revoked, not yet valid, expired)
      -> currency -> merchant blocklist -> category allowlist -> merchant allowlist
-     -> time-of-day window -> per-transaction cap -> rolling window limits
+     -> time-of-day window -> per-transaction cap -> velocity limits
+     -> rolling window limits -> wallet balance
      -> approval threshold (REQUIRE_APPROVAL instead of APPROVE).
 3. Hard denials always beat REQUIRE_APPROVAL. A human cannot approve a request that
    breaks a hard rule; they must edit the mandate instead.
@@ -53,7 +54,9 @@ class Reason(StrEnum):
     MERCHANT_NOT_ALLOWED = "merchant_not_allowed"
     OUTSIDE_ACTIVE_HOURS = "outside_active_hours"
     OVER_PER_TRANSACTION_LIMIT = "over_per_transaction_limit"
+    OVER_VELOCITY_LIMIT = "over_velocity_limit"
     OVER_ROLLING_LIMIT = "over_rolling_limit"
+    INSUFFICIENT_FUNDS = "insufficient_funds"
     ABOVE_APPROVAL_THRESHOLD = "above_approval_threshold"
 
 
@@ -62,6 +65,18 @@ class RollingLimit:
     """At most ``cap`` across any window of length ``window`` ending at the request time."""
 
     cap: Money
+    window: timedelta
+
+
+@dataclass(frozen=True, slots=True)
+class VelocityLimit:
+    """At most ``max_attempts`` payment requests in any window of length ``window``.
+
+    A rolling limit bounds how much is spent; this bounds how often the agent asks. It
+    catches one big purchase split into many small ones under the approval threshold.
+    """
+
+    max_attempts: int
     window: timedelta
 
 
@@ -97,6 +112,7 @@ class Mandate:
     approval_threshold: Money | None = None  # amounts strictly above this need a human
     active_hours: ActiveHours | None = None
     revoked: bool = False
+    velocity_limits: tuple[VelocityLimit, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +132,14 @@ class PriorSpend:
     """One earlier approved spend or live hold that counts towards rolling limits."""
 
     amount: Money
+    at: datetime
+    mandate_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PriorAttempt:
+    """One earlier request, whatever its outcome. Counts towards velocity limits."""
+
     at: datetime
     mandate_id: str
 
@@ -156,6 +180,15 @@ def spent_in_window(
         if h.mandate_id == mandate_id and window_start < h.at <= window_end:
             amounts.append(h.amount)
     return sum_money(amounts, currency)
+
+
+def attempts_in_window(
+    attempts: Sequence[PriorAttempt], *, mandate_id: str, window_end: datetime, window: timedelta
+) -> int:
+    """Count requests under ``mandate_id``, with the same half-open window as spending."""
+    _require_aware(window_end, "window_end")
+    window_start = window_end - window
+    return sum(a.mandate_id == mandate_id and window_start < a.at <= window_end for a in attempts)
 
 
 def within_active_hours(hours: ActiveHours, at: datetime) -> bool:
@@ -246,12 +279,18 @@ def evaluate(
     history: Sequence[PriorSpend],
     *,
     kill_switch_on: bool,
+    attempts: Sequence[PriorAttempt] | None = None,
+    available: Money | None = None,
 ) -> PolicyResult:
     """Decide APPROVE, DENY or REQUIRE_APPROVAL for one spend request.
 
     Follows the evaluation order in the module docstring and stops at the first hard
     failure, so there is exactly one reason and it is always the same one for the same
     input. APPROVE is reachable only by falling through every rule.
+
+    ``attempts`` are the agent's earlier requests; None when a human approves a payment,
+    because that is not the agent asking again. ``available`` is the unreserved wallet
+    balance; None when the deployment does not require a funded wallet.
     """
     now = request.requested_at
     _require_aware(now, "requested_at")
@@ -322,6 +361,16 @@ def evaluate(
     else:
         t.ok("per_transaction_max", f"{amount} <= {m.per_transaction_max}")
 
+    if attempts is None or not m.velocity_limits:
+        t.skip("velocity", "not checked for approvals" if attempts is None else "no limit set")
+    else:
+        for v in m.velocity_limits:
+            made = attempts_in_window(attempts, mandate_id=m.id, window_end=now, window=v.window)
+            detail = f"{made} earlier + this one vs {v.max_attempts} per {v.window}"
+            if made + 1 > v.max_attempts:
+                return t.deny(Reason.OVER_VELOCITY_LIMIT, detail)
+            t.ok("velocity", detail)
+
     for limit in m.rolling_limits:
         spent = spent_in_window(
             history,
@@ -334,6 +383,14 @@ def evaluate(
         if spent + amount > limit.cap:
             return t.deny(Reason.OVER_ROLLING_LIMIT, detail)
         t.ok("rolling_limit", detail)
+
+    if available is None:
+        t.skip("wallet_balance", "a funded wallet is not required")
+    elif amount > available:
+        # The balance stays out of the trace: the trace goes back to the agent.
+        return t.deny(Reason.INSUFFICIENT_FUNDS, f"wallet cannot cover {amount}")
+    else:
+        t.ok("wallet_balance", f"covers {amount}")
 
     if m.approval_threshold is not None and amount > m.approval_threshold:
         t.lines.append(f"ASK approval_threshold: {amount} > {m.approval_threshold}")

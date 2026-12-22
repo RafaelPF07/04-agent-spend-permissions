@@ -50,8 +50,11 @@ def _cmd_seed(_: argparse.Namespace) -> int:
 def _cmd_demo(args: argparse.Namespace) -> int:
     from agentspend.demo.agent import print_table, run
 
-    print_table(run(args.base_url, args.agent_key))
-    return 0
+    outcomes = run(args.base_url, args.agent_key)
+    print_table(outcomes)
+    matched = sum(o.status == o.step.expect for o in outcomes)
+    print(f"{matched}/{len(outcomes)} outcomes as expected")
+    return 0 if matched == len(outcomes) else 1
 
 
 def _cmd_recover(_: argparse.Namespace) -> int:

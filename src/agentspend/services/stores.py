@@ -29,7 +29,7 @@ from agentspend.db import (
     PostingRow,
     utcnow,
 )
-from agentspend.money import Money
+from agentspend.money import Money, sum_money
 
 
 # ------------------------------------------------------------------ idempotency
@@ -201,6 +201,16 @@ class SqlLedger:
         return core_ledger.Posting(
             p.account, core_ledger.Direction(p.direction), Money(p.amount_minor, p.currency)
         )
+
+    def balance(self, code: str, currency: str) -> Money:
+        """One account's balance, folded by the same core rule as ``Ledger.balance``."""
+        account = self.s.get(AccountRow, code)
+        if account is None:
+            return Money.zero(currency)
+        type_ = core_ledger.AccountType(account.type)
+        rows = self.s.scalars(select(PostingRow).where(PostingRow.account == code))
+        amounts = [core_ledger.signed_amount(type_, self._posting(p)) for p in rows]
+        return sum_money(amounts, account.currency)
 
     def load(self) -> core_ledger.Ledger:
         """Replay the whole journal through core, which re-checks every entry on the way."""

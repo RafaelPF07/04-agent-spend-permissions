@@ -27,11 +27,11 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentspend import merchants
@@ -55,6 +55,7 @@ from agentspend.payments.provider import (
 )
 from agentspend.schemas import AuthoriseRequest
 from agentspend.services import killswitch
+from agentspend.services.locks import AgentLocks
 from agentspend.services.mapping import (
     COUNTED_STATUSES,
     IN_FLIGHT_STATUSES,
@@ -117,6 +118,8 @@ class PaymentService:
     provider: PaymentProvider
     audit_factory: Callable[[Session], AuditSink] = ChainedAuditSink
     now: Callable[[], datetime] = utcnow
+    require_funded_wallet: bool = True
+    locks: AgentLocks = field(default_factory=AgentLocks)
 
     # ------------------------------------------------------------ agent: authorise
     def authorise(
@@ -136,7 +139,7 @@ class PaymentService:
         assert claim is not None
 
         try:
-            with session_scope(self.sessions) as s:  # 2. reserve
+            with self.locks.hold(agent_id), session_scope(self.sessions) as s:  # 2. reserve
                 payment_id = self._reserve(s, agent_id, req, claim)
         except Exception:
             # Nothing was reserved, so free the key. After a takeover we cannot be sure the
@@ -239,18 +242,14 @@ class PaymentService:
         amount: Money,
         now: datetime,
         description: str,
+        *,
+        agent_is_asking: bool = True,
     ) -> policy.PolicyResult:
+        """Gather the facts and hand them to core. ``s`` must hold the write lock."""
         mandates = [
             row_to_mandate(r)
-            for r in s.scalars(select(MandateRow).where(MandateRow.agent_id == agent.id)).all()
+            for r in s.scalars(select(MandateRow).where(MandateRow.agent_id == agent.id))
         ]
-        history_rows = s.scalars(
-            select(PaymentAttempt).where(
-                PaymentAttempt.agent_id == agent.id,
-                PaymentAttempt.status.in_(COUNTED_STATUSES),
-            )
-        ).all()
-        history = [attempt_to_prior_spend(a) for a in history_rows]
         spend = policy.SpendRequest(
             agent_id=agent.id,
             merchant_id=merchant.id,
@@ -260,8 +259,71 @@ class PaymentService:
             description=description,
         )
         return policy.evaluate(
-            mandates, spend, history, kill_switch_on=killswitch.is_blocked(s, agent)
+            mandates,
+            spend,
+            self._history(s, agent, now, mandates),
+            kill_switch_on=killswitch.is_blocked(s, agent),
+            attempts=self._attempts(s, agent, now, mandates) if agent_is_asking else None,
+            available=self._available(s, agent, amount.currency)
+            if self.require_funded_wallet
+            else None,
         )
+
+    @staticmethod
+    def _history(
+        s: Session, agent: Agent, now: datetime, mandates: list[policy.Mandate]
+    ) -> list[policy.PriorSpend]:
+        """Counted spend inside the longest window any mandate uses. Core applies the rule."""
+        longest = max((r.window for m in mandates for r in m.rolling_limits), default=None)
+        if longest is None:
+            return []
+        rows = s.scalars(
+            select(PaymentAttempt).where(
+                PaymentAttempt.agent_id == agent.id,
+                PaymentAttempt.status.in_(COUNTED_STATUSES),
+                PaymentAttempt.counted_at >= now - longest,
+            )
+        )
+        return [attempt_to_prior_spend(a) for a in rows]
+
+    @staticmethod
+    def _attempts(
+        s: Session, agent: Agent, now: datetime, mandates: list[policy.Mandate]
+    ) -> list[policy.PriorAttempt]:
+        """Earlier requests. Ones refused for velocity do not count, or a client that keeps
+        retrying would lock itself out for good."""
+        longest = max((v.window for m in mandates for v in m.velocity_limits), default=None)
+        if longest is None:
+            return []
+        rows = s.execute(
+            select(PaymentAttempt.created_at, PaymentAttempt.mandate_id, PaymentAttempt.reasons)
+            .where(PaymentAttempt.agent_id == agent.id)
+            .where(PaymentAttempt.created_at >= now - longest)
+        )
+        return [
+            policy.PriorAttempt(at, mandate_id or "")
+            for at, mandate_id, reasons in rows
+            if policy.Reason.OVER_VELOCITY_LIMIT.value not in reasons
+        ]
+
+    @staticmethod
+    def _available(s: Session, agent: Agent, currency: str) -> Money:
+        """Wallet balance minus reservations the ledger cannot see yet.
+
+        A hold reaches the ledger only once the provider confirms it, so in between it must
+        be subtracted here. All of the owner's agents share the wallet.
+        """
+        reserved = s.scalar(
+            select(func.coalesce(func.sum(PaymentAttempt.amount_minor), 0))
+            .join(Agent, Agent.id == PaymentAttempt.agent_id)
+            .where(
+                Agent.owner_id == agent.owner_id,
+                PaymentAttempt.currency == currency,
+                PaymentAttempt.status == "authorising",
+            )
+        )
+        balance = SqlLedger(s).balance(wallet(agent.owner_id, currency), currency)
+        return balance - Money(int(reserved or 0), currency)
 
     def _snapshot(self, payment_id: str) -> PaymentAttempt:
         with session_scope(self.sessions, read_only=True) as s:
@@ -361,7 +423,8 @@ class PaymentService:
 
     def approve(self, owner_id: str, payment_id: str) -> dict[str, Any]:
         """Human approval. Hard rules are re-checked: approval only lifts the threshold."""
-        with session_scope(self.sessions) as s:
+        agent_id = self._snapshot(payment_id).agent_id
+        with self.locks.hold(agent_id), session_scope(self.sessions) as s:
             attempt, agent = self._owned_attempt(s, owner_id, payment_id)
             if attempt.status != "pending_approval":
                 raise InvalidStateError(attempt.status)
@@ -373,6 +436,7 @@ class PaymentService:
                 Money(attempt.amount_minor, attempt.currency),
                 now,
                 attempt.description,
+                agent_is_asking=False,
             )
             only_threshold = result.decision is policy.Decision.REQUIRE_APPROVAL and set(
                 result.reasons

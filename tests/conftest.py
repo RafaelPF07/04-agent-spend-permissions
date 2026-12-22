@@ -43,6 +43,9 @@ def _settings() -> Settings:
     return Settings(
         database_url="sqlite:///:memory:",
         payment_provider="fake",
+        # The scaffold's tests pay from an unfunded wallet (one asserts it goes to -8.00).
+        # The wallet check has its own tests in tests/integration/test_hardening.py.
+        require_funded_wallet=False,
         STRIPE_WEBHOOK_SECRET=WEBHOOK_SECRET,  # type: ignore[call-arg]
     )
 

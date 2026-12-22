@@ -14,7 +14,7 @@ from datetime import UTC, datetime, time, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from agentspend.merchants import CATEGORIES
 from agentspend.money import CURRENCY_EXPONENTS
@@ -42,16 +42,24 @@ def _aware_utc(v: datetime) -> datetime:
 
 
 # ---------------------------------------------------------------- mandates
+def _window_sane(v: timedelta) -> timedelta:
+    # Stored as whole seconds, so half a second would silently become an empty window.
+    if v < timedelta(seconds=1) or v > timedelta(days=366) or v.microseconds:
+        raise ValueError("window must be whole seconds, between 1 second and 366 days")
+    return v
+
+
+Window = Annotated[timedelta, AfterValidator(_window_sane)]  # "P7D", "PT1H" or seconds
+
+
 class RollingLimitSpec(_Strict):
     cap_minor: PositiveMinorUnits
-    window: timedelta  # ISO 8601 duration, e.g. "P7D", or seconds
+    window: Window
 
-    @field_validator("window")
-    @classmethod
-    def _window_sane(cls, v: timedelta) -> timedelta:
-        if v <= timedelta(0) or v > timedelta(days=366):
-            raise ValueError("window must be between 1 second and 366 days")
-        return v
+
+class VelocityLimitSpec(_Strict):
+    max_attempts: Annotated[int, Field(strict=True, ge=1, le=100_000)]
+    window: Window
 
 
 class ActiveHoursSpec(_Strict):
@@ -93,6 +101,7 @@ class MandateSpec(_Strict):
     blocked_merchants: list[str] = Field(default_factory=list)
     per_transaction_max_minor: PositiveMinorUnits | None = None
     rolling_limits: list[RollingLimitSpec] = Field(default_factory=list)
+    velocity_limits: list[VelocityLimitSpec] = Field(default_factory=list)
     approval_threshold_minor: MinorUnits | None = None
     active_hours: ActiveHoursSpec | None = None
 

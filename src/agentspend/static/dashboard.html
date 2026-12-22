@@ -39,7 +39,7 @@
           background: var(--card); color: var(--fg); min-width: 280px; }
   .tag { padding: 1px 6px; border-radius: 4px; font-size: 12px; border: 1px solid currentColor; }
   .authorised, .captured { color: var(--ok); }
-  .pending_approval { color: var(--warn); }
+  .pending_approval, .authorising, .capturing, .voiding { color: var(--warn); }
   .denied, .failed { color: var(--bad); }
   .voided { color: var(--muted); }
   .muted { color: var(--muted); }
@@ -92,9 +92,10 @@
 <script>
 // Display-only formatting. All amounts arrive as integer minor units; never do maths here.
 const fmt = (minor, cur) => {
-  const sym = {GBP: "£", EUR: "€", USD: "$"}[cur] ?? cur + " ";
+  const sym = {GBP: "£", EUR: "€", USD: "$", JPY: "¥"}[cur] ?? cur + " ";
   const sign = minor < 0 ? "-" : "";
   const a = Math.abs(minor);
+  if (cur === "JPY") return `${sign}${sym}${a}`;  // yen has no minor unit
   return `${sign}${sym}${Math.floor(a / 100)}.${String(a % 100).padStart(2, "0")}`;
 };
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
