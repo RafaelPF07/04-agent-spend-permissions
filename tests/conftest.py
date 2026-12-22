@@ -86,7 +86,7 @@ def ctx() -> Iterator[Ctx]:
 
 @pytest.fixture
 def full_ctx() -> Iterator[Ctx]:
-    """Full context: real hash-chained audit. Needs Rafael's core modules."""
+    """Full context: real hash-chained audit."""
     client, provider = _build(ChainedAuditSink)
     o, ok, a, ak = _seed_people(client)
     with client:

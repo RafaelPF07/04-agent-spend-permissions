@@ -43,7 +43,7 @@ packages = ["src/agentspend"]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = [
-    "core: tests for Rafael's core modules (xfail until implemented)",
+    "core: tests for the four core modules",
     "stripe_live_test: hits the real Stripe test-mode API; needs STRIPE_SECRET_KEY=sk_test_...",
 ]
 filterwarnings = [

@@ -10,10 +10,12 @@ from __future__ import annotations
 import subprocess
 import sys
 import threading
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from agentspend import cli
+from agentspend.config import get_settings
 from agentspend.core.idempotency import (
     LEASE,
     RETENTION,
@@ -347,4 +349,26 @@ def test_a_process_that_really_dies(world):
     world.clock[0] = T0 + LEASE
     assert world.pay(700, "x-0")[0] == 201
     assert world.count(PaymentAttempt) == 1
+    world.check_books()
+
+
+def test_recover_command(world, monkeypatch, capsys):
+    """The CLI uses the real clock, so the crash is dated ten minutes before now."""
+    world.clock[0] = datetime.now(UTC) - timedelta(minutes=10)
+    a = world.add_agent(
+        valid_from=world.clock[0] - timedelta(days=1),
+        valid_until=world.clock[0] + timedelta(days=9),
+    )
+    world.provider.fail["hold"] = ("before", Crash())
+    with pytest.raises(Crash):
+        world.pay(850, "k", a)
+    monkeypatch.setenv("AGENTSPEND_DATABASE_URL", str(world.svc.sessions.kw["bind"].url))
+    monkeypatch.setenv("AGENTSPEND_PAYMENT_PROVIDER", "fake")
+    get_settings.cache_clear()
+    try:
+        assert cli.main(["recover"]) == 0
+    finally:
+        get_settings.cache_clear()
+    out = capsys.readouterr().out
+    assert "-> authorised" in out and "1 stuck payment(s) found" in out
     world.check_books()

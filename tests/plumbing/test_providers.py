@@ -6,7 +6,12 @@ from pydantic import ValidationError
 
 from agentspend.config import Settings
 from agentspend.money import Money
-from agentspend.payments.provider import FakeProvider, ProviderError, StripeProvider
+from agentspend.payments.provider import (
+    FakeProvider,
+    ProviderError,
+    ProviderOutcomeUnknownError,
+    StripeProvider,
+)
 
 GBP = lambda n: Money(n, "GBP")
 
@@ -105,3 +110,25 @@ def test_stripe_wrapper_capture_passes_amount_and_key():
         "options": {"idempotency_key": "pay_1:capture"},
     }
     assert h.status == "succeeded" and h.captured == GBP(700)
+
+
+def test_stripe_wrapper_separates_refusals_from_unknown_outcomes():
+    """A timeout may hide a hold that was placed; a refusal cannot. Stubbed, no network."""
+    import stripe
+
+    sp = StripeProvider("sk_test_dummy")
+
+    def raises(exc):
+        def create(params, options):
+            raise exc
+
+        intents = SimpleNamespace(create=create)
+        sp._client = SimpleNamespace(v1=SimpleNamespace(payment_intents=intents))
+        with pytest.raises(ProviderError) as got:
+            sp.create_hold(GBP(850), idempotency_key="k", metadata={})
+        return type(got.value)
+
+    assert raises(stripe.APIConnectionError("timeout")) is ProviderOutcomeUnknownError
+    assert raises(stripe.APIError("oops", http_status=500)) is ProviderOutcomeUnknownError
+    assert raises(stripe.IdempotencyError("busy", http_status=409)) is ProviderOutcomeUnknownError
+    assert raises(stripe.InvalidRequestError("bad", param="amount")) is ProviderError
