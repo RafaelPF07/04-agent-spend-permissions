@@ -1,0 +1,1 @@
+Teach the concept named in $ARGUMENTS using docs/LEARNING.md and the domain primer in CLAUDE.md. Give a short explanation (under 200 words), one worked example with numbers in pence, and two questions to check understanding. Ask Rafael to answer before you reveal anything further.

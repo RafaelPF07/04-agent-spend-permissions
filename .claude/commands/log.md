@@ -1,0 +1,1 @@
+Append an entry to docs/LOG.md for this session: date, minutes spent (ask Rafael), what was built, tests added or un-xfailed, bugs found, decisions made (also add to docs/DECISIONS.md if non-obvious), and the proposed next session. Keep it under 15 lines.
