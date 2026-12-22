@@ -240,7 +240,12 @@ def audit_books(svc: PaymentService, folder: str) -> dict[str, Any]:
     """Compare our database with the provider's."""
     truth = provider_truth(folder)
     by_ref = {h["ref"]: h for h in truth}
-    same = {"authorised": "requires_capture", "captured": "succeeded", "voided": "canceled"}
+    same = {
+        "authorised": "requires_capture",
+        "captured": "succeeded",
+        "voided": "canceled",
+        "failed": "declined",  # the fake declines amounts ending in 99
+    }
     with session_scope(svc.sessions, read_only=True) as s:
         ours = list(s.scalars(select(PaymentAttempt)))
         ledger = SqlLedger(s)
@@ -249,21 +254,23 @@ def audit_books(svc: PaymentService, folder: str) -> dict[str, Any]:
             for code in (holds("ag_crash", "GBP"), payable("tesco", "GBP"), wallet(OWNER, "GBP"))
         ]
         chain_ok = verify_audit(s).ok
-    disagree = 0
+    disagree: Counter[str] = Counter()
     for a in ours:
         h = by_ref.get(a.provider_ref or "")
-        disagree += (
+        if (
             h is None
             or h["status"] != same.get(a.status)
             or h["captured"] != a.captured_minor
             or h["amount"] != a.amount_minor
-        )
+        ):
+            disagree[f"ours {a.status}, provider {h['status'] if h else 'has none'}"] += 1
     held = sum(h["amount"] for h in truth if h["status"] == "requires_capture")
     paid = sum(h["captured"] or 0 for h in truth)
     return {
         "payments": len(ours),
         "extra_holds_at_provider": len(truth) - len({h["payment_id"] for h in truth}),
-        "payments_that_disagree": disagree,
+        "payments_that_disagree": disagree.total(),
+        "disagreements": dict(sorted(disagree.items())),
         "ledger_matches_provider": got == [held, paid, FUNDS - held - paid],
         "audit_chain_ok": chain_ok,
     }

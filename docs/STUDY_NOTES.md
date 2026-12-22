@@ -417,9 +417,9 @@ do not say you wrote the core unaided unless you have re-implemented it.
 
 > Spending-permissions API for AI agents (Python, FastAPI, SQLite): deny-by-default mandate
 > engine with rolling limits and human approval, append-only double-entry ledger, idempotency
-> keys and a SHA-256 hash-chained audit log; 188 test functions including Hypothesis
+> keys and a SHA-256 hash-chained audit log; 201 test functions including Hypothesis
 > properties, parallel-overspend and crash-recovery tests; demo blocks 5/5 out-of-policy
-> purchases including a prompt-injection attack; 31 ms p50 per authorisation (local, fake
+> purchases including a prompt-injection attack; 28 ms p50 per authorisation (local, fake
 > provider). Built with Claude Code.
 
 Add "Stripe test mode" only after M5 is done.

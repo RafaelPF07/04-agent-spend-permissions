@@ -30,3 +30,10 @@ Template (copy per session; Claude Code appends via /log):
 - Decisions: D6 to D16. D6 and D14 need Rafael's view.
 - Not done: M5 (no Stripe key), screen recording. CLAUDE.md was not edited and is out of date on the payment flow.
 - Next session: Rafael reads STUDY_NOTES section 1 and does exercises 1 and 2.
+
+## 2026-12-22, adversarial review by Claude
+- Fixed, each with a test that failed first: clock set back reopened caps; audit list showed other owners' events; unknown merchants in a blocklist blocked nothing; early cancel webhooks were dropped; fake-provider holds died on restart; timed-out approvals, captures and voids stayed stuck; invalid Unicode gave 500; percent-encoded database paths (D17 to D20).
+- Added: `benchmarks/torture.py` with controls, `verify-audit --anchor`, `agentspend demo` in one command.
+- The benchmark's first full run reported 3 mismatches in the safe variant. They were 3 declined payments that the checker did not know how to compare; the checker was fixed and everything rerun.
+- CLAUDE.md sections 4.5, 5 and 7 now describe the current flow.
+- Still pending: M5 (Stripe), screen recording, D6 and D14 for Rafael to confirm.

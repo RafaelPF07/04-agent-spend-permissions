@@ -1,0 +1,68 @@
+{
+  "date": "2026-12-22",
+  "machine": "Windows-11-10.0.26300-SP0, Python 3.15.0",
+  "seed": 1,
+  "race": {
+    "write lock first": {
+      "trials": 200,
+      "trials_over_cap": 0,
+      "worst_spend_minor": 3900,
+      "answers": {
+        "201": 600,
+        "403": 2400
+      }
+    },
+    "control: default engine": {
+      "trials": 200,
+      "trials_over_cap": 177,
+      "worst_spend_minor": 6500,
+      "answers": {
+        "201": 835,
+        "403": 2165
+      }
+    }
+  },
+  "crash": {
+    "stable provider key": {
+      "kills": 100,
+      "state_when_killed": {
+        "between payments": 6,
+        "cancel: provider had acted": 7,
+        "cancel: provider had not acted": 4,
+        "capture: provider had acted": 14,
+        "capture: provider had not acted": 14,
+        "claim saved, nothing decided": 12,
+        "hold: provider had acted": 32,
+        "hold: provider had not acted": 11
+      },
+      "payments": 327,
+      "extra_holds_at_provider": 0,
+      "payments_that_disagree": 0,
+      "disagreements": {},
+      "ledger_matches_provider": true,
+      "audit_chain_ok": true
+    },
+    "control: new key per call": {
+      "kills": 100,
+      "state_when_killed": {
+        "between payments": 5,
+        "cancel: provider had acted": 6,
+        "cancel: provider had not acted": 10,
+        "capture: provider had acted": 6,
+        "capture: provider had not acted": 8,
+        "claim saved, nothing decided": 14,
+        "hold: provider had acted": 30,
+        "hold: provider had not acted": 21
+      },
+      "payments": 327,
+      "extra_holds_at_provider": 30,
+      "payments_that_disagree": 11,
+      "disagreements": {
+        "ours authorised, provider canceled": 5,
+        "ours authorised, provider succeeded": 6
+      },
+      "ledger_matches_provider": false,
+      "audit_chain_ok": true
+    }
+  }
+}

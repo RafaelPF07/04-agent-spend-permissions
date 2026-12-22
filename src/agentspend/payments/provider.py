@@ -92,6 +92,8 @@ class FakeProvider:
     def close(self) -> None:
         self._db.close()
 
+    __del__ = close  # tests drop hundreds of these without closing them
+
     def _once(self, key: str, op: str, args: list[Any], act: Callable[[], Row]) -> ProviderHold:
         """Run ``act`` and save its hold, or return what this key returned before."""
         said = json.dumps([op, *args], sort_keys=True)
