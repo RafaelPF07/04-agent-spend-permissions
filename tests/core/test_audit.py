@@ -9,6 +9,7 @@ from hypothesis import strategies as st
 
 from agentspend.core.audit import (
     GENESIS_HASH,
+    Anchor,
     append,
     canonical_bytes,
     compute_hash,
@@ -144,6 +145,7 @@ def test_any_single_payload_edit_is_detected(n, data):
 
 
 # ------------------------------------------------------------------ added with the implementation
+NEXT = dict(at=T0, actor="mallory", action="test.event", payload={})
 BASE = dict(seq=0, at=T0, actor="x", action="y", payload={}, prev_hash=GENESIS_HASH)
 
 
@@ -195,3 +197,24 @@ def test_append_does_not_mutate_and_matches_next_event():
 def test_cutting_the_tail_is_not_detected():
     """A known limit, written down as a test: only an external head hash catches this."""
     assert verify_chain(build(5)[:3]).ok
+
+
+def test_an_anchor_catches_a_cut_tail_and_a_full_rewrite():
+    chain = build(5)
+    anchor = Anchor(4, chain[4].hash)
+    assert verify_chain(chain, anchor=anchor).ok
+    assert verify_chain([*chain, next_event(chain[-1], **NEXT)], anchor=anchor).ok
+    r = verify_chain(chain[:3], anchor=anchor)
+    assert not r.ok and r.first_bad_seq == 3 and "cut short" in (r.reason or "")
+    # Cut, then grow back to the old length with valid hashes: only the anchor can tell.
+    forged = chain[:3]
+    for _ in range(2):
+        forged.append(next_event(forged[-1], **NEXT))
+    assert verify_chain(forged).ok
+    r = verify_chain(forged, anchor=anchor)
+    assert not r.ok and r.first_bad_seq == 4 and "rewritten" in (r.reason or "")
+
+
+def test_an_anchor_does_not_cover_later_events():
+    chain = build(5)
+    assert verify_chain(chain[:4], anchor=Anchor(2, chain[2].hash)).ok

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from agentspend.core.policy import ActiveHours, Mandate, PriorSpend, RollingLimit, VelocityLimit
@@ -74,13 +74,15 @@ IN_FLIGHT_STATUSES = ("authorising", "capturing", "voiding")
 COUNTED_STATUSES = ("authorised", "captured", *IN_FLIGHT_STATUSES)
 
 
-def attempt_to_prior_spend(a: PaymentAttempt) -> PriorSpend:
+def attempt_to_prior_spend(a: PaymentAttempt, now: datetime) -> PriorSpend:
     amount = a.captured_minor if a.status == "captured" and a.captured_minor else a.amount_minor
     return PriorSpend(
         amount=Money(amount, a.currency),
         # Not created_at: a request approved days later must use up the window it was
         # approved in, or old pending requests would bypass the rolling cap.
-        at=a.counted_at or a.created_at,
+        # Never later than now: if the clock was set back since, a spend dated in the future
+        # would fall outside every window and the cap would be free again (D17).
+        at=min(a.counted_at or a.created_at, now),
         mandate_id=a.mandate_id or "",
     )
 

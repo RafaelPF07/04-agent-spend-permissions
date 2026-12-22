@@ -16,12 +16,20 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from agentspend.merchants import CATEGORIES
+from agentspend.merchants import CATALOGUE, CATEGORIES
 from agentspend.money import CURRENCY_EXPONENTS
 
 MinorUnits = Annotated[int, Field(strict=True, ge=0, le=10_000_000)]
 PositiveMinorUnits = Annotated[int, Field(strict=True, gt=0, le=10_000_000)]
 Currency = Annotated[str, Field(min_length=3, max_length=3)]
+
+
+def _encodable(v: str) -> str:
+    v.encode("utf-8")  # a lone surrogate ("\ud800") is valid JSON but cannot be stored or hashed
+    return v
+
+
+Text = Annotated[str, AfterValidator(_encodable)]
 
 
 class _Strict(BaseModel):
@@ -120,6 +128,15 @@ class MandateSpec(_Strict):
             raise ValueError(f"unknown categories {unknown}; known: {sorted(CATEGORIES)}")
         return v
 
+    @field_validator("allowed_merchants", "blocked_merchants")
+    @classmethod
+    def _known_merchants(cls, v: list[str] | None) -> list[str] | None:
+        # A typo in the blocklist would otherwise block nothing, without a word.
+        unknown = sorted(set(v or ()) - CATALOGUE.keys())
+        if unknown:
+            raise ValueError(f"unknown merchants {unknown}; known: {sorted(CATALOGUE)}")
+        return v
+
     @model_validator(mode="after")
     def _coherent(self) -> MandateSpec:
         start = self.valid_from or datetime.now(UTC)
@@ -149,7 +166,7 @@ class MandateOut(BaseModel):
 
 # ---------------------------------------------------------------- agents
 class AgentCreate(_Strict):
-    name: str = Field(min_length=1, max_length=200)
+    name: Text = Field(min_length=1, max_length=200)
 
 
 class AgentCreated(BaseModel):
@@ -166,10 +183,10 @@ class AgentOut(BaseModel):
 
 # ---------------------------------------------------------------- payments
 class AuthoriseRequest(_Strict):
-    merchant_id: str = Field(min_length=1, max_length=100)
+    merchant_id: Text = Field(min_length=1, max_length=100)
     amount_minor: PositiveMinorUnits
     currency: Currency = "GBP"
-    description: str = Field(default="", max_length=500)
+    description: Text = Field(default="", max_length=500)
 
     _cur = field_validator("currency")(_check_currency)
 

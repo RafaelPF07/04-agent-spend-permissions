@@ -155,8 +155,10 @@ hash and the next event no longer fits.
 - **Why `hmac.compare_digest`:** it takes the same time wherever the strings differ. These
   hashes are not secret, so here it is a good habit, not a needed defence. Say that if asked.
 - **Follow-up:** *How would you beat it?* With write access to the file: rewrite everything
-  after your edit, or cut off the end. Both pass. The fix is to keep the newest hash
-  somewhere the attacker cannot reach.
+  after your edit, or cut off the end. Both pass, because the chain only checks itself.
+- **The `anchor` argument** closes that. An anchor is an event number and its hash, noted down
+  somewhere the attacker cannot reach. Event 41 must still exist with that hash. Since each
+  hash covers everything before it, one anchor fixes all of events 0 to 41, and none after.
 
 ---
 
@@ -232,6 +234,8 @@ same answer, which makes it easy to test and lets `approve` run it again.
   one a microsecond later is in; one right now is in.
 - **Why this way:** with one end open and one closed, back-to-back windows never count a spend
   twice.
+- **What if the clock is set back?** Then recent spends are later than `end` and would not
+  count: the full cap again. The service passes `min(recorded time, now)`, so they do (D17).
 - **Follow-up:** *Rolling or calendar week?* A calendar limit resets on Monday, so £50 on Sunday
   and £50 on Monday is £100 in two days. A rolling window does not allow that.
 
@@ -305,6 +309,14 @@ this bug; `test_two_requests_that_decide_at_the_same_moment` forces it.
 
 In all three the money is counted as spent from step 2. The mistake would be to assume it was not.
 
+The first is finished by the client's retry. For approve, capture and void there is no retry, so
+the running server also sweeps up payments in flight for over 120 seconds, once a minute.
+
+**Does it really work?** `benchmarks/torture.py` kills a worker at random moments and compares
+our books with the provider's. Then it does the same with one safeguard removed, to show that
+the test can fail. Be ready to say what it does not show: the provider is fake, and killing a
+process is not a power cut.
+
 **Why not one big transaction?** You cannot roll back Stripe. You can only write down what you
 are about to do, do it in a repeatable way, then write down what happened.
 
@@ -330,7 +342,7 @@ Short versions. Say them in your own words.
    same goes for the `authorising` row: it must be saved before the outside world changes.
 7. **What does the hash chain protect against?** It detects edits, deletions in the middle and
    reordering. It does not detect cutting off the end or a full rewrite of the tail. Keep the
-   newest hash elsewhere, or use an HMAC key the database never sees. Certificate Transparency
+   newest hash elsewhere (`verify-audit --anchor`), or use an HMAC key the database never sees. Certificate Transparency
    publishes signed tree heads for this reason; AP2 signs each mandate, we only hash.
 8. **Why deny by default and a fixed order?** A forgotten rule should block money, not release it.
    The fixed order gives the same reason every time and puts hard rules before the human.
@@ -357,7 +369,8 @@ Likely extras:
 
 - **What was the hardest bug?** The race and the crash window in section 5. Say that Claude found
   and fixed them, then explain them well.
-- **What would you fix first?** Reading the wallet's whole history on each payment.
+- **What would you fix first?** One write lock for everybody. Then a stored balance snapshot:
+  SQLite now adds up the wallet's postings, but still all of them, on each payment.
 - **Has it run against Stripe?** Not until M5 is done. Say so.
 
 ---

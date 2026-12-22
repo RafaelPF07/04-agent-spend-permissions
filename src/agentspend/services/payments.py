@@ -96,6 +96,8 @@ def _scope(agent_id: str) -> str:
     return f"agent:{agent_id}"
 
 
+HOLD_CANCELED = "payment_intent.canceled"
+
 STATUS_HTTP = {
     "authorised": 201,
     "pending_approval": 202,
@@ -284,7 +286,7 @@ class PaymentService:
                 PaymentAttempt.counted_at >= now - longest,
             )
         )
-        return [attempt_to_prior_spend(a) for a in rows]
+        return [attempt_to_prior_spend(a, now) for a in rows]
 
     @staticmethod
     def _attempts(
@@ -301,7 +303,7 @@ class PaymentService:
             .where(PaymentAttempt.created_at >= now - longest)
         )
         return [
-            policy.PriorAttempt(at, mandate_id or "")
+            policy.PriorAttempt(min(at, now), mandate_id or "")  # min: see D17
             for at, mandate_id, reasons in rows
             if policy.Reason.OVER_VELOCITY_LIMIT.value not in reasons
         ]
@@ -374,6 +376,8 @@ class PaymentService:
                 attempt.trace = [*attempt.trace, problem]
             self._audit(s, actor, attempt)
             self._store_response(s, attempt)
+            if ref is not None and problem is None and self._cancel_already_seen(s, ref):
+                self._release(s, attempt, agent, "stripe")
 
     def _transfer(
         self, s: Session, what: str, attempt: PaymentAttempt, debit: str, credit: str, amount: Money
@@ -628,9 +632,18 @@ class PaymentService:
             if s.get(WebhookEventRow, event_id) is not None:
                 return True, False
             s.add(WebhookEventRow(event_id=event_id, type=event_type, payload=event))
-            if event_type != "payment_intent.canceled" or not isinstance(obj, dict):
+            if event_type != HOLD_CANCELED or not isinstance(obj, dict):
                 return False, False
             return False, self._provider_canceled(s, str(obj.get("id")))
+
+    @staticmethod
+    def _cancel_already_seen(s: Session, provider_ref: str) -> bool:
+        """Webhooks can overtake us: the cancel may arrive before we have saved the hold's ref."""
+        canceled_ref = WebhookEventRow.payload["data"]["object"]["id"].as_string()
+        q = select(WebhookEventRow.event_id).where(
+            WebhookEventRow.type == HOLD_CANCELED, canceled_ref == provider_ref
+        )
+        return s.scalar(q.limit(1)) is not None
 
     def _provider_canceled(self, s: Session, provider_ref: str) -> bool:
         """The provider released a hold, e.g. the authorisation expired after about 7 days."""

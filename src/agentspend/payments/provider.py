@@ -15,14 +15,17 @@ The Stripe wrapper refuses to start with anything except a test key.
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from agentspend.auth import new_id
 from agentspend.money import Money
 
+Row = tuple[Any, ...]  # one line of the fake provider's holds table
 HoldStatus = Literal["requires_capture", "succeeded", "canceled", "declined"]
 
 
@@ -59,80 +62,103 @@ class PaymentProvider(Protocol):
 
 
 class FakeProvider:
-    """Deterministic in-memory provider for tests, the demo, and offline work.
+    """Deterministic stand-in for tests, the demo, and offline work.
 
     - amount ending in ...99 minor units is declined (simulates an issuer decline).
     - Same idempotency key + same arguments returns the same result (like Stripe).
     - Same idempotency key + different arguments raises ProviderError.
+
+    It keeps its own SQLite database, separate from ours, because a real provider remembers
+    its holds when our server restarts. ``path`` defaults to memory, for tests.
     """
 
     name = "fake"
 
-    def __init__(self) -> None:
-        self._holds: dict[str, ProviderHold] = {}
-        self._idem: dict[str, tuple[tuple[Any, ...], ProviderHold]] = {}
+    def __init__(self, path: str = ":memory:") -> None:
         self._lock = threading.Lock()
+        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=30)
+        # Survives a killed process, not a power cut. Enough for a fake, and it costs no fsync.
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=OFF")
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS holds (ref TEXT PRIMARY KEY, status TEXT, "
+            "amount INTEGER, currency TEXT, captured INTEGER, decline_code TEXT)"
+        )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS idem (key TEXT PRIMARY KEY, args TEXT, result TEXT)"
+        )
         self.calls: list[tuple[str, str]] = []  # (operation, ref) for assertions
 
-    def _replay(self, key: str, args: tuple[Any, ...]) -> ProviderHold | None:
-        if key in self._idem:
-            prev_args, result = self._idem[key]
-            if prev_args != args:
-                raise ProviderError("idempotency key reused with different parameters")
-            return result
-        return None
+    def close(self) -> None:
+        self._db.close()
+
+    def _once(self, key: str, op: str, args: list[Any], act: Callable[[], Row]) -> ProviderHold:
+        """Run ``act`` and save its hold, or return what this key returned before."""
+        said = json.dumps([op, *args], sort_keys=True)
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")  # other processes may share the file
+            try:
+                old = self._db.execute(
+                    "SELECT args, result FROM idem WHERE key = ?", (key,)
+                ).fetchone()
+                if old is not None and old[0] != said:
+                    raise ProviderError("idempotency key reused with different parameters")
+                row: Row = tuple(json.loads(old[1])) if old else act()
+                if old is None:
+                    self._db.execute("INSERT OR REPLACE INTO holds VALUES (?,?,?,?,?,?)", row)
+                    self._db.execute(
+                        "INSERT INTO idem VALUES (?,?,?)", (key, said, json.dumps(row))
+                    )
+                    self.calls.append((op, row[0]))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+        ref, status, amount, currency, captured, decline_code = row
+        return ProviderHold(
+            ref,
+            status,
+            Money(amount, currency),
+            None if captured is None else Money(captured, currency),
+            decline_code,
+        )
+
+    def _open_hold(self, ref: str, verb: str) -> Row:
+        row: Row | None = self._db.execute("SELECT * FROM holds WHERE ref = ?", (ref,)).fetchone()
+        if row is None:
+            raise ProviderError(f"no such hold {ref}")
+        if row[1] != "requires_capture":
+            raise ProviderError(f"cannot {verb} a hold in status {row[1]}")
+        return row
 
     def create_hold(
         self, amount: Money, *, idempotency_key: str, metadata: Mapping[str, str]
     ) -> ProviderHold:
-        args = ("create", amount, tuple(sorted(metadata.items())))
-        with self._lock:
-            if (r := self._replay(idempotency_key, args)) is not None:
-                return r
-            ref = new_id("pi_fake")
-            if amount.amount % 100 == 99:
-                hold = ProviderHold(ref, "declined", amount, decline_code="card_declined")
-            else:
-                hold = ProviderHold(ref, "requires_capture", amount)
-            self._holds[ref] = hold
-            self._idem[idempotency_key] = (args, hold)
-            self.calls.append(("create", ref))
-            return hold
+        def act() -> Row:
+            declined = amount.amount % 100 == 99
+            status, code = ("declined", "card_declined") if declined else ("requires_capture", None)
+            return new_id("pi_fake"), status, amount.amount, amount.currency, None, code
+
+        args = [amount.amount, amount.currency, dict(metadata)]
+        return self._once(idempotency_key, "create", args, act)
 
     def capture(self, ref: str, *, amount: Money | None, idempotency_key: str) -> ProviderHold:
-        args = ("capture", ref, amount)
-        with self._lock:
-            if (r := self._replay(idempotency_key, args)) is not None:
-                return r
-            hold = self._holds.get(ref)
-            if hold is None:
-                raise ProviderError(f"no such hold {ref}")
-            if hold.status != "requires_capture":
-                raise ProviderError(f"cannot capture a hold in status {hold.status}")
-            to_capture = amount or hold.amount
-            if to_capture > hold.amount:
+        def act() -> Row:
+            _, _, held, currency, _, _ = self._open_hold(ref, "capture")
+            wanted = amount or Money(held, currency)
+            if wanted > Money(held, currency):
                 raise ProviderError("capture exceeds authorised amount")
-            new = replace(hold, status="succeeded", captured=to_capture)
-            self._holds[ref] = new
-            self._idem[idempotency_key] = (args, new)
-            self.calls.append(("capture", ref))
-            return new
+            return ref, "succeeded", held, currency, wanted.amount, None
+
+        args = [ref, None if amount is None else [amount.amount, amount.currency]]
+        return self._once(idempotency_key, "capture", args, act)
 
     def cancel(self, ref: str, *, idempotency_key: str) -> ProviderHold:
-        args = ("cancel", ref)
-        with self._lock:
-            if (r := self._replay(idempotency_key, args)) is not None:
-                return r
-            hold = self._holds.get(ref)
-            if hold is None:
-                raise ProviderError(f"no such hold {ref}")
-            if hold.status != "requires_capture":
-                raise ProviderError(f"cannot cancel a hold in status {hold.status}")
-            new = replace(hold, status="canceled")
-            self._holds[ref] = new
-            self._idem[idempotency_key] = (args, new)
-            self.calls.append(("cancel", ref))
-            return new
+        def act() -> Row:
+            _, _, held, currency, _, _ = self._open_hold(ref, "cancel")
+            return ref, "canceled", held, currency, None, None
+
+        return self._once(idempotency_key, "cancel", [ref], act)
 
 
 def assert_test_key(api_key: str) -> None:

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, cast
 
-from sqlalchemy import ColumnElement, CursorResult, delete, null, select, update
+from sqlalchemy import ColumnElement, CursorResult, delete, func, null, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -23,9 +23,11 @@ from agentspend.core import ledger as core_ledger
 from agentspend.core.idempotency import IdempotencyRecord, RecordState, StoredResponse
 from agentspend.db import (
     AccountRow,
+    Agent,
     AuditEventRow,
     IdempotencyRow,
     JournalEntryRow,
+    PaymentAttempt,
     PostingRow,
     utcnow,
 )
@@ -178,8 +180,35 @@ class ChainedAuditSink:
         self.s.flush()
 
 
-def verify_audit(session: Session) -> core_audit.VerifyResult:
-    return core_audit.verify_chain(load_chain(session))
+def verify_audit(
+    session: Session, anchor: core_audit.Anchor | None = None
+) -> core_audit.VerifyResult:
+    return core_audit.verify_chain(load_chain(session), anchor=anchor)
+
+
+def audit_events_for(session: Session, owner_id: str, limit: int) -> list[AuditEventRow]:
+    """Newest events about this owner. The chain is shared by all owners, the contents are not.
+
+    An event is theirs if they or their agent did it, or if it concerns their payment (recovery
+    and webhooks act as "system" and "stripe"). Everyone sees the global kill switch.
+    """
+    agents = select(Agent.id).where(Agent.owner_id == owner_id)
+    payments = select(PaymentAttempt.id).where(PaymentAttempt.agent_id.in_(agents))
+    q = (
+        select(AuditEventRow)
+        .where(
+            or_(
+                AuditEventRow.actor == f"owner:{owner_id}",
+                AuditEventRow.actor.in_(agents.with_only_columns("agent:" + Agent.id)),
+                AuditEventRow.payload["owner_id"].as_string() == owner_id,
+                AuditEventRow.payload["payment_id"].as_string().in_(payments),
+                AuditEventRow.action == "kill_switch.global",
+            )
+        )
+        .order_by(AuditEventRow.seq.desc())
+        .limit(limit)
+    )
+    return list(session.scalars(q))
 
 
 # ------------------------------------------------------------------ ledger
@@ -203,14 +232,25 @@ class SqlLedger:
         )
 
     def balance(self, code: str, currency: str) -> Money:
-        """One account's balance, folded by the same core rule as ``Ledger.balance``."""
+        """One account's balance, derived from its postings on every call.
+
+        The database adds up each side; core decides which side counts as plus. Loading every
+        posting into Python instead made each payment slower than the one before.
+        """
         account = self.s.get(AccountRow, code)
         if account is None:
             return Money.zero(currency)
         type_ = core_ledger.AccountType(account.type)
-        rows = self.s.scalars(select(PostingRow).where(PostingRow.account == code))
-        amounts = [core_ledger.signed_amount(type_, self._posting(p)) for p in rows]
-        return sum_money(amounts, account.currency)
+        sides = self.s.execute(
+            select(PostingRow.direction, func.sum(PostingRow.amount_minor))
+            .where(PostingRow.account == code)
+            .group_by(PostingRow.direction)
+        )
+        totals = [
+            core_ledger.Posting(code, core_ledger.Direction(d), Money(total, account.currency))
+            for d, total in sides
+        ]
+        return sum_money([core_ledger.signed_amount(type_, p) for p in totals], account.currency)
 
     def load(self) -> core_ledger.Ledger:
         """Replay the whole journal through core, which re-checks every entry on the way."""

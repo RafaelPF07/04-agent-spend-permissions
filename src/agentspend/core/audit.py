@@ -14,8 +14,9 @@ rewrite the whole chain from the edit point onwards. Mitigations (stretch goals)
 the latest head hash somewhere you do not control (an email to yourself, a git commit),
 or key the hash with an HMAC secret held outside the database.
 
-Dropping events from the END of the log is also invisible to ``verify_chain``: a shorter
-chain is still a valid chain. Only an externally stored head hash catches that.
+Dropping events from the END of the log is also invisible to the chain alone: a shorter
+chain is still a valid chain. Pass ``verify_chain`` an ``Anchor``, an event number and hash
+written down earlier somewhere else, and it catches both that and a full rewrite.
 """
 
 from __future__ import annotations
@@ -48,6 +49,14 @@ class VerifyResult:
     checked: int
     first_bad_seq: int | None = None
     reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Anchor:
+    """Event ``seq`` had this ``hash`` when somebody noted it down outside the database."""
+
+    seq: int
+    hash: str
 
 
 def _reject_ambiguous(value: Any, where: str = "payload") -> None:
@@ -151,13 +160,17 @@ def _broken(index: int, event: AuditEvent, reason: str) -> VerifyResult:
     return VerifyResult(ok=False, checked=index, first_bad_seq=event.seq, reason=reason)
 
 
-def verify_chain(events: Sequence[AuditEvent]) -> VerifyResult:
+def verify_chain(events: Sequence[AuditEvent], *, anchor: Anchor | None = None) -> VerifyResult:
     """Recompute every hash and link. Report the first broken event.
 
     Failure kinds to detect: seq gap or reorder, prev_hash not equal to the previous
     event's hash, stored hash not equal to the recomputed hash, first event not linked
     to GENESIS_HASH. Compare hashes with hmac.compare_digest. One pass, O(n).
     ``checked`` counts the events that passed before the walk stopped.
+
+    With an ``anchor``, the event it names must still be there with the same hash. That fixes
+    everything up to it. Events after the anchor can still be cut off unnoticed, so the
+    protection is only as fresh as the anchor.
     """
     expected_prev = GENESIS_HASH
     for i, ev in enumerate(events):
@@ -178,5 +191,10 @@ def verify_chain(events: Sequence[AuditEvent]) -> VerifyResult:
             return _broken(i, ev, f"event cannot be encoded: {exc}")
         if not hmac.compare_digest(ev.hash.encode(), recomputed.encode()):
             return _broken(i, ev, "stored hash does not match the event's contents")
+        if anchor is not None and anchor.seq == i and ev.hash != anchor.hash:
+            return _broken(i, ev, "history was rewritten: hash differs from the anchor")
         expected_prev = ev.hash
+    if anchor is not None and not 0 <= anchor.seq < len(events):
+        n = len(events)
+        return VerifyResult(False, n, n, f"log was cut short: anchor names event {anchor.seq}")
     return VerifyResult(ok=True, checked=len(events))

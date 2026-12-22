@@ -77,4 +77,4 @@ Steps: `docs/STRIPE_SETUP.md`. Nothing below has been run against Stripe.
 - [ ] Read `docs/STUDY_NOTES.md`; answer the interview questions out loud
 - [ ] Re-implement exercises 1 to 7 on a practice branch
 - [ ] Confirm or change D6 (one mandate per agent and currency) and D14 (velocity, wallet)
-- [ ] Update CLAUDE.md sections 4.5, 5 and 7, which describe the old payment flow (D12)
+- [x] CLAUDE.md sections 4.5, 5 and 7 describe the current payment flow (updated by Claude)

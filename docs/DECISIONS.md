@@ -77,7 +77,7 @@ Format: number, date, status, context, decision, consequences. Add an entry for 
 - Recovery: a client retry after the lease (D13), `recover_in_flight` when the server starts, or `uv run agentspend recover`. Payments in flight for over 24 hours are reported, not touched, because the provider may have forgotten the key.
 - A timeout, dropped connection or 5xx is `ProviderOutcomeUnknownError`: the payment stays in flight and the caller gets 503. Marking it failed could leave a real hold that nobody knows about.
 - The decision is final once `authorising` is saved. A kill switch turned on a moment later does not stop that hold; the owner can void it.
-- Consequences: two audit events per authorised payment. CLAUDE.md sections 4.5, 5 and 7 still describe the old key, flow and statuses.
+- Consequences: two audit events per authorised payment.
 - Databases made by the old scaffold lack the new columns. Delete `data\db\agentspend.db*` and seed again.
 
 ## D13. An idempotency claim is a lease, and store writes are compare-and-swap
@@ -102,3 +102,28 @@ Format: number, date, status, context, decision, consequences. Add an entry for 
 - Date: 2026-12-22. Status: accepted.
 - Context: the SQL ledger did not check an account's currency. A EUR purchase would have posted euros to the GBP wallet, and since the journal is append-only, balances would have failed from then on.
 - Decision: `check_accounts` in core is used by both ledgers. GBP accounts keep the plain names; others get a suffix, for example `owner:o:wallet:EUR`.
+
+## D17. A spend dated in the future counts as happening now
+- Date: 2026-12-22. Status: accepted (review).
+- Context: windows end at `now`. If the machine's clock was set back, even by a second, recent spends lay after `now`, outside every window, and the whole cap was free again. The same held for velocity limits.
+- Decision: the service hands core `min(recorded time, now)`. The window rule itself (D9) is unchanged.
+- Consequences: a spend recorded while the clock ran fast uses up the cap for longer than it should. That is the safe direction. A clock moved FORWARD still ages spends out early; nothing here can detect that.
+
+## D18. The fake provider keeps its own database file
+- Date: 2026-12-22. Status: accepted (review).
+- Context: it kept holds in memory. After a server restart, capture and void of every open hold answered 502, so the money stayed held for good. `recover` in a second process could not see the first one's holds either.
+- Decision: `FakeProvider(path)` stores holds and idempotency results in SQLite, next to the main file (`agentspend.db.fake-provider`), in memory for tests. It is a separate database because a real provider is a separate system. That also makes it a judge we can compare our books with, which `benchmarks/torture.py` does.
+- Holds made by the old in-memory version are lost. Delete `data\db\agentspend.db*` and seed again.
+
+## D19. Timeouts and late webhooks finish by themselves
+- Date: 2026-12-22. Status: accepted (review).
+- A purchase that times out is finished by the client's retry. Approve, capture and void have no such retry, and answered 409 until the next restart. `agentspend serve` now runs `recover_in_flight` every 60 seconds.
+- A cancel webhook can arrive before we have saved the hold it names (crash after the hold). It was recorded and ignored, and recovery then booked a hold that no longer existed. Settling now looks for an earlier cancel of the same hold and releases it.
+
+## D20. Other fixes from the review
+- Date: 2026-12-22. Status: accepted (review).
+- `GET /v1/owner/audit` returned every owner's events. It now returns the caller's own, plus global kill switch events without saying who pressed it. `verify` still walks the shared chain.
+- Merchant ids in a mandate must exist in the registry. Blocking "Tesco" used to block nothing, because the id is `tesco`.
+- Text that is not valid Unicode gets 422, not 500. Validation errors no longer echo the input.
+- `verify-audit` prints `head=NUMBER:HASH`. Note it down somewhere else and pass it back as `--anchor` to detect a cut tail or a full rewrite up to that event (extends D8).
+- `SqlLedger.balance` lets SQLite add up each side instead of loading every posting. Still derived, never stored; core still decides the sign.

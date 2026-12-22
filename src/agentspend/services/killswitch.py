@@ -1,8 +1,8 @@
 """Global and per-agent kill switches. PLUMBING (implemented).
 
 Global ON: every agent payment is denied, no exceptions, until an owner turns it off.
-Agent frozen: that agent's payments are denied. Live holds are not auto-cancelled; the
-owner dashboard offers "freeze and void open holds" as a separate, explicit action.
+Agent frozen: that agent's new payments are denied. Neither switch touches holds that already
+exist: the agent can still capture them, and the owner can void them one by one.
 """
 
 from __future__ import annotations

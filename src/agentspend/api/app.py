@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -38,7 +39,9 @@ def build_provider(settings: Settings) -> PaymentProvider:
         if not settings.stripe_secret_key:
             raise RuntimeError("AGENTSPEND_PAYMENT_PROVIDER=stripe but STRIPE_SECRET_KEY is empty")
         return StripeProvider(settings.stripe_secret_key)
-    return FakeProvider()
+    db = settings.database_url.removeprefix("sqlite:///")
+    in_file = db != settings.database_url and ":memory:" not in db
+    return FakeProvider(f"{db}.fake-provider" if in_file else ":memory:")
 
 
 def create_app(
@@ -92,6 +95,12 @@ def _err(status: int, error: str, detail: str | None = None) -> JSONResponse:
 
 
 def _install_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(RequestValidationError)
+    async def _invalid(_: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's default also echoes the input, which crashes if that is not valid Unicode.
+        errors = [{k: e[k] for k in ("type", "loc", "msg")} for e in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
     @app.exception_handler(idem.InvalidKeyError)
     async def _bad_key(_: Request, exc: idem.InvalidKeyError) -> JSONResponse:
         return _err(400, "invalid_idempotency_key", str(exc))
@@ -115,7 +124,12 @@ def _install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ProviderOutcomeUnknownError)
     async def _prov_unknown(_: Request, exc: ProviderOutcomeUnknownError) -> JSONResponse:
         log.warning("provider outcome unknown: %s", exc)
-        return _err(503, "provider_outcome_unknown", "retry later with the same Idempotency-Key")
+        return _err(
+            503,
+            "provider_outcome_unknown",
+            "the server keeps trying to finish this payment; read its status, or repeat a "
+            "purchase with the same Idempotency-Key, in about 3 minutes",
+        )
 
     @app.exception_handler(OperationalError)
     async def _db_busy(_: Request, exc: OperationalError) -> JSONResponse:

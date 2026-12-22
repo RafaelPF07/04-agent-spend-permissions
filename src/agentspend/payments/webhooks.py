@@ -16,15 +16,6 @@ from typing import Any
 
 DEFAULT_TOLERANCE_SECONDS = 300
 
-HANDLED_EVENT_TYPES = frozenset(
-    {
-        "payment_intent.amount_capturable_updated",  # hold placed (manual capture)
-        "payment_intent.succeeded",  # captured
-        "payment_intent.canceled",  # hold released
-        "payment_intent.payment_failed",
-    }
-)
-
 
 class WebhookVerificationError(Exception):
     pass

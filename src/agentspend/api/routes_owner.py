@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from agentspend.auth import KeyKind, generate_api_key, hash_api_key, new_id
 from agentspend.core.policy import find_overlap
-from agentspend.db import Agent, AuditEventRow, MandateRow, PaymentAttempt, session_scope
+from agentspend.db import Agent, MandateRow, PaymentAttempt, session_scope
 from agentspend.schemas import (
     AgentCreate,
     AgentCreated,
@@ -26,7 +26,7 @@ from agentspend.schemas import (
 )
 from agentspend.services import killswitch
 from agentspend.services.mapping import attempt_to_out, row_to_mandate, spec_to_rules
-from agentspend.services.stores import SqlLedger, verify_audit
+from agentspend.services.stores import SqlLedger, audit_events_for, verify_audit
 
 from .deps import OwnerDep, PaymentsDep, SessionDep, SessionsDep
 
@@ -226,17 +226,20 @@ def set_kill_switch(
 def list_audit(
     owner: OwnerDep, session: SessionDep, limit: Annotated[int, Query(ge=1, le=500)] = 100
 ) -> list[dict[str, Any]]:
-    rows = session.scalars(select(AuditEventRow).order_by(AuditEventRow.seq.desc()).limit(limit))
+    """Your own events. ``seq`` has gaps where other owners' events sit in the shared chain."""
     return [
         {
             "seq": r.seq,
             "at": r.at.isoformat(),
-            "actor": r.actor,
+            # Only a kill switch event can come from someone else. Do not say who.
+            "actor": "another owner"
+            if r.actor.startswith("owner:") and r.actor != f"owner:{owner.id}"
+            else r.actor,
             "action": r.action,
             "payload": r.payload,
             "hash": r.hash[:12],
         }
-        for r in rows.all()
+        for r in audit_events_for(session, owner.id, limit)
     ]
 
 
