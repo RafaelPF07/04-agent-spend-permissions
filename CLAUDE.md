@@ -217,10 +217,13 @@ Debiting a liability reduces it: the wallet goes down when money is reserved.
   at least 24 hours; requests that fail validation or clash with a concurrent request
   are not saved, so they can be retried; GET and DELETE do not need keys.
 - Our contract (`core/idempotency.py`) mirrors that: new, replay, conflict (422),
-  in progress (409), expired after 24 h (treated as new). Keys are scoped per agent.
+  in progress (409), expired after 24 h (treated as new). Keys are scoped per agent. A
+  claim is a lease: after 120 s in progress, a retry with the same body takes it over.
 - Two layers: our API's idempotency protects the agent-to-us hop; the key we pass to
-  Stripe (`{agent_id}:{client_key}:hold`) protects the us-to-Stripe hop. A crash after
-  Stripe placed a hold but before we committed is safe: the retry replays at Stripe.
+  Stripe protects the us-to-Stripe hop. It comes from our stored payment id
+  (`{payment_id}:hold`, `:capture:{amount}`, `:cancel`), which is committed before the
+  call. A crash after Stripe placed a hold is safe: whoever finishes the payment repeats
+  the call with the same key and gets the same hold (DECISIONS D12, D13).
 
 ### 4.6 Mandate evaluation
 
@@ -307,7 +310,8 @@ h_n = SHA256(canonical(seq=n, at, actor, action, payload, prev=h_{n-1}))
   .claude/settings.json  .claude/commands/{next,review,explain,log}.md
   data/README.md  data/db/ (SQLite file)  data/private/ (never committed, never read)
   docs/PLAN.md  docs/DECISIONS.md  docs/LEARNING.md  docs/LOG.md
-  notebooks/           (scratch analysis only, e.g. latency plots)
+  notebooks/latency.py      authorise latency on this machine
+  benchmarks/torture.py     race and crash benchmark, with controls; results.json
   src/agentspend/
     money.py           Money type, integer minor units            PLUMBING (done)
     config.py          settings from .env, test-key guard          PLUMBING (done)
@@ -316,20 +320,21 @@ h_n = SHA256(canonical(seq=n, at, actor, action, payload, prev=h_{n-1}))
     merchants.py       merchant registry (category source)         PLUMBING (done)
     schemas.py         Pydantic request/response + MandateSpec     PLUMBING (done)
     core/
-      policy.py        mandate evaluation                          CORE (Rafael)
-      ledger.py        double-entry ledger                         CORE (Rafael)
-      idempotency.py   idempotency semantics (+ in-memory store)   CORE (Rafael)
-      audit.py         hash chain append/verify                    CORE (Rafael)
+      policy.py        mandate evaluation                          CORE (written by Claude, D7)
+      ledger.py        double-entry ledger                         CORE (written by Claude, D7)
+      idempotency.py   idempotency semantics (+ in-memory store)   CORE (written by Claude, D7)
+      audit.py         hash chain append/verify, anchors           CORE (written by Claude, D7)
     services/
-      payments.py      orchestration: idem -> policy -> provider -> ledger -> audit
+      payments.py      orchestration: idem -> policy -> provider -> ledger -> audit; recovery
       stores.py        SQL idempotency store, audit sink, SQL ledger
       mapping.py       rows <-> core dataclasses
       killswitch.py    global + per-agent switches
+      locks.py         per-agent in-process lock (fairness, not safety)
     payments/
-      provider.py      PaymentProvider protocol, FakeProvider, StripeProvider (test only)
+      provider.py      PaymentProvider protocol, FakeProvider (own SQLite file), StripeProvider (test only)
       webhooks.py      Stripe signature verification via stripe library
     api/
-      app.py           create_app, error mapping (NotImplementedError -> 501), /healthz
+      app.py           create_app, error mapping, /healthz
       deps.py          sessions, owner/agent auth dependencies
       routes_owner.py  agents, mandates, approvals, kill switch, audit, balances
       routes_agent.py  /me, authorise, capture
@@ -337,11 +342,11 @@ h_n = SHA256(canonical(seq=n, at, actor, action, payload, prev=h_{n-1}))
     static/dashboard.html  owner dashboard (vanilla JS, polls every 5 s)
     demo/agent.py      scripted fake agent, 12 scenarios incl. prompt injection
     demo/seed.py       demo owner, agent, mandate, wallet top-up
-    cli.py             `uv run agentspend serve|seed|demo|verify-audit`
-  tests/
-    plumbing/          passing now
-    core/              xfail until Rafael implements each module
-    integration/       full HTTP flow; xfail until all four core modules work
+    demo/standalone.py `agentspend demo` without a key: server, agent and owner in one command
+    cli.py             `uv run agentspend serve|seed|demo|recover|verify-audit`
+  tests/               all passing, no xfail marks
+    plumbing/  core/
+    integration/       HTTP flow, races, crashes, hardening, review findings
 ```
 
 Data flow for `POST /v1/agent/payments`:
@@ -351,24 +356,31 @@ agent --Bearer as_agt_..., Idempotency-Key--> routes_agent.authorise
    |
    v
 PaymentService.authorise
-   |-- tx1: core.idempotency.begin  (claim key, commit)  -- replay? return stored response
-   |-- tx2:
+   |-- tx1 claim:   core.idempotency.begin, commit  -- replay? return stored response
+   |-- tx2 reserve: (every write transaction takes SQLite's write lock before reading)
    |     merchants.lookup(merchant_id) -> category (never trust the agent)
-   |     load mandates + counted history (authorised/captured attempts)
+   |     load mandates + counted history (in flight, authorised, captured) + wallet balance
    |     core.policy.evaluate(...)  -> APPROVE | REQUIRE_APPROVAL | DENY + reasons + trace
-   |     APPROVE:   provider.create_hold(key="{agent}:{client_key}:hold")
-   |                core.ledger.validate_entry -> SqlLedger.post (Dr wallet, Cr holds)
-   |     REQUIRE:   status pending_approval (owner approves on dashboard)
-   |     audit sink -> core.audit.append -> audit_events row
-   |     core.idempotency.complete(response)        (commit)
-   |-- on exception: core.idempotency.abandon, re-raise
+   |     APPROVE:   status authorising: the money counts as spent from here
+   |     REQUIRE:   status pending_approval (owner approves on dashboard), store response
+   |     DENY:      status denied, store response
+   |     audit event, commit         -- on exception: core.idempotency.abandon, re-raise
+   |-- no lock held: provider.create_hold(key="{payment_id}:hold")
+   |-- tx3 settle:  ledger entry (Dr wallet, Cr holds), status authorised | failed,
+   |                audit event, core.idempotency.complete(response), commit
    v
 201 authorised | 202 pending_approval | 403 denied | 402 failed (provider decline)
+503 provider_outcome_unknown (timeout): the payment stays in flight until recovered
 ```
 
+Capture and void follow the same reserve, call, settle steps (`capturing`, `voiding`).
+`recover_in_flight` finishes payments left in flight by a crash or timeout: when `serve`
+starts, every 60 s while it runs, and from `agentspend recover`.
+
 Webhook flow: raw body -> `stripe.Webhook.construct_event` (signature + 300 s tolerance)
--> insert `webhook_events(event_id)` (duplicate -> 200 no-op) -> on
-`payment_intent.canceled` release the hold in the ledger -> 200.
+-> in one transaction: insert `webhook_events(event_id)` (duplicate -> 200 no-op) and, on
+`payment_intent.canceled`, release the hold in the ledger -> 200. A cancel for a hold we
+have not recorded yet is applied when that payment settles.
 
 ## 6. Data sources and external APIs
 
@@ -473,12 +485,12 @@ SQLite tables (`src/agentspend/db.py`). Money is always `amount_minor INTEGER` +
 | `owners` | id, name, api_key_hash (sha256, unique) | created by `seed` |
 | `agents` | id, owner_id, name, api_key_hash, frozen | `frozen` = per-agent kill switch |
 | `mandates` | id, owner_id, agent_id, currency, rules (JSON), valid_from, valid_until, revoked | `rules` is a validated `MandateSpec` |
-| `payment_attempts` | id, agent_id, mandate_id, merchant_id, merchant_category, amount_minor, captured_minor, currency, status, decision, reasons (JSON), trace (JSON), provider_ref | status: pending_approval, authorised, denied, captured, voided, failed |
+| `payment_attempts` | id, agent_id, mandate_id, merchant_id, merchant_category, amount_minor, captured_minor, currency, status, decision, reasons (JSON), trace (JSON), provider_ref, counted_at, in_flight_since, idempotency_key, claim_created_at | settled: pending_approval, authorised, denied, captured, voided, failed; in flight: authorising, capturing, voiding |
 | `accounts` | code, type, currency | chart of accounts |
 | `journal_entries` | id, occurred_at, description, reference | append-only (trigger) |
 | `postings` | id, entry_id, account, direction, amount_minor, currency | append-only (trigger) |
 | `audit_events` | seq (PK), at, actor, action, payload (JSON), prev_hash, hash (unique) | append-only (trigger) |
-| `idempotency_keys` | scope, key (unique together), fingerprint, state, status_code, body, created_at | |
+| `idempotency_keys` | scope, key (unique together), fingerprint, state, status_code, body, created_at, claimed_at | `claimed_at` starts the 120 s lease |
 | `webhook_events` | event_id (PK), type, payload, received_at | dedupe |
 | `settings` | key, value | `kill_switch_global` |
 
@@ -495,16 +507,17 @@ Mandate rule language (JSON accepted by `POST /v1/owner/mandates`):
   "blocked_merchants": [],
   "per_transaction_max_minor": 2000,
   "rolling_limits": [{"cap_minor": 5000, "window": "P7D"}],
+  "velocity_limits": [{"max_attempts": 10, "window": "PT1H"}],
   "approval_threshold_minor": 1500,
   "active_hours": {"start": "08:00", "end": "22:00", "tz": "Europe/London",
                    "weekdays": [0, 1, 2, 3, 4, 5, 6]}
 }
 ```
 
-Core dataclasses: `Mandate`, `RollingLimit`, `ActiveHours`, `SpendRequest`,
-`PriorSpend`, `PolicyResult` (policy); `Account`, `Posting`, `JournalEntry` (ledger);
+Core dataclasses: `Mandate`, `RollingLimit`, `VelocityLimit`, `ActiveHours`, `SpendRequest`,
+`PriorSpend`, `PriorAttempt`, `PolicyResult` (policy); `Account`, `Posting`, `JournalEntry` (ledger);
 `IdempotencyRecord`, `StoredResponse`, `BeginResult` (idempotency); `AuditEvent`,
-`VerifyResult` (audit).
+`Anchor`, `VerifyResult` (audit).
 
 API summary:
 
@@ -516,7 +529,7 @@ API summary:
 | POST/GET `/v1/owner/mandates`, POST `.../{id}/revoke` | owner | mandates |
 | GET `/v1/owner/payments`, POST `.../{id}/approve`, `/reject`, `/void` | owner | approvals |
 | GET/POST `/v1/owner/kill-switch` | owner | global switch |
-| GET `/v1/owner/audit`, `/v1/owner/audit/verify` | owner | audit |
+| GET `/v1/owner/audit`, `/v1/owner/audit/verify` | owner | own events; the whole chain |
 | GET `/v1/owner/balances` | owner | ledger-derived balances |
 | GET `/v1/agent/me` | agent | own mandates |
 | POST `/v1/agent/payments` (needs `Idempotency-Key`) | agent | authorise |
