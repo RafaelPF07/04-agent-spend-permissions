@@ -1,4 +1,4 @@
-"""Tests for core/idempotency.py. xfail until implemented."""
+"""Tests for core/idempotency.py."""
 
 import threading
 from datetime import UTC, datetime, timedelta
@@ -8,6 +8,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from agentspend.core.idempotency import (
+    LEASE,
+    RETENTION,
     IdempotencyConflictError,
     IdempotencyError,
     InMemoryIdempotencyStore,
@@ -22,7 +24,7 @@ from agentspend.core.idempotency import (
     validate_key,
 )
 
-pytestmark = [pytest.mark.core, pytest.mark.xfail(reason="core: not implemented yet", strict=False)]
+pytestmark = pytest.mark.core
 
 NOW = datetime(2026, 10, 21, 12, tzinfo=UTC)
 FP = "a" * 64
@@ -149,3 +151,135 @@ def test_only_one_concurrent_winner():
     if errors:
         raise errors[0]
     assert len(winners) == 1 and len(losers) == 15
+
+
+# ------------------------------------------------------------------ added with the implementation
+def test_conflict_is_reported_even_while_in_progress():
+    store = InMemoryIdempotencyStore()
+    begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW)
+    with pytest.raises(IdempotencyConflictError):
+        begin(store, scope="s", key="k", request_fingerprint="b" * 64, now=NOW)
+
+
+def test_retention_boundary_is_half_open():
+    store = InMemoryIdempotencyStore()
+    begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW)
+    complete(store, scope="s", key="k", response=StoredResponse(201, {}))
+    just_before = NOW + RETENTION - timedelta(microseconds=1)
+    assert not begin(store, scope="s", key="k", request_fingerprint=FP, now=just_before).is_new
+    assert begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW + RETENTION).is_new
+
+
+def test_dead_claim_is_taken_over_after_the_lease():
+    store = InMemoryIdempotencyStore()
+    begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW)
+    with pytest.raises(RequestInProgressError):
+        begin(
+            store,
+            scope="s",
+            key="k",
+            request_fingerprint=FP,
+            now=NOW + LEASE - timedelta(microseconds=1),
+        )
+    r = begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW + LEASE)
+    assert r.is_new and r.taken_over and r.claim is not None
+    assert r.claim.created_at == NOW and r.claim.claimed_at == NOW + LEASE
+    with pytest.raises(RequestInProgressError):  # the takeover holds a new lease
+        begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW + LEASE)
+
+
+def test_old_holder_cannot_abandon_the_new_holders_claim():
+    store = InMemoryIdempotencyStore()
+    first = begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW)
+    second = begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW + LEASE)
+    abandon(store, scope="s", key="k", claim=first.claim)
+    assert store.get("s", "k") == second.claim
+    abandon(store, scope="s", key="k", claim=second.claim)
+    assert store.get("s", "k") is None
+
+
+def test_first_stored_response_is_never_overwritten():
+    store = InMemoryIdempotencyStore()
+    begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW)
+    complete(store, scope="s", key="k", response=StoredResponse(201, {"id": 1}))
+    with pytest.raises(IdempotencyError):
+        complete(store, scope="s", key="k", response=StoredResponse(500, {}))
+    assert begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW).replay == (
+        StoredResponse(201, {"id": 1})
+    )
+
+
+class LosingStore(InMemoryIdempotencyStore):
+    """Every compare-and-swap loses, as if another request always got there first."""
+
+    def insert_if_absent(self, record):
+        return False
+
+    def replace_if_unchanged(self, old, new):
+        return False
+
+
+def test_endless_contention_gives_409_not_a_hang():
+    with pytest.raises(RequestInProgressError):
+        begin(LosingStore(), scope="s", key="k", request_fingerprint=FP, now=NOW)
+
+    store = LosingStore()
+    InMemoryIdempotencyStore.insert_if_absent(
+        store,
+        begin(
+            InMemoryIdempotencyStore(), scope="s", key="k", request_fingerprint=FP, now=NOW
+        ).claim,
+    )
+    for later in (NOW + LEASE, NOW + RETENTION):
+        with pytest.raises(RequestInProgressError):
+            begin(store, scope="s", key="k", request_fingerprint=FP, now=later)
+    with pytest.raises(IdempotencyError, match="changed while completing"):
+        complete(store, scope="s", key="k", response=StoredResponse(201, {}))
+
+
+def test_compare_and_swap_refuses_a_stale_record():
+    store = InMemoryIdempotencyStore()
+    old = begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW).claim
+    new = begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW + LEASE).claim
+    assert not store.replace_if_unchanged(old, old)
+    assert not store.delete_if_unchanged(old)
+    assert store.get("s", "k") == new
+
+
+class SlowReadStore(InMemoryIdempotencyStore):
+    """Makes all threads finish their first read before any of them writes."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.barrier, self.local = threading.Barrier(n), threading.local()
+
+    def get(self, scope, key):
+        rec = super().get(scope, key)
+        if not getattr(self.local, "seen", False):
+            self.local.seen = True
+            self.barrier.wait()
+        return rec
+
+
+@pytest.mark.parametrize("age", [LEASE, RETENTION])
+def test_only_one_winner_for_a_dead_or_expired_record(age):
+    """All threads see the same stale record at once. Delete-then-insert gives several winners."""
+    n = 8
+    store = SlowReadStore(n)
+    seed = begin(InMemoryIdempotencyStore(), scope="s", key="k", request_fingerprint=FP, now=NOW)
+    store.insert_if_absent(seed.claim)
+    results = []
+
+    def worker():
+        try:
+            r = begin(store, scope="s", key="k", request_fingerprint=FP, now=NOW + age)
+            results.append("won" if r.is_new else "replay")
+        except RequestInProgressError:
+            results.append("409")
+
+    threads = [threading.Thread(target=worker) for _ in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == ["409"] * (n - 1) + ["won"]

@@ -4,8 +4,6 @@
 - AuditSink / ChainedAuditSink write audit events; hashes come from core.audit.
 - SqlLedger persists journal entries after core.ledger validates them, and rebuilds a
   core Ledger from the database to derive balances.
-
-The tests for the parts that depend on core are marked xfail until Rafael's code lands.
 """
 
 from __future__ import annotations
@@ -13,9 +11,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, CursorResult, delete, null, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -39,8 +37,11 @@ class SqlIdempotencyStore:
         self.s = session
 
     def _row(self, scope: str, key: str) -> IdempotencyRow | None:
+        # populate_existing: read the database, not a copy this session cached earlier.
         return self.s.scalar(
-            select(IdempotencyRow).where(IdempotencyRow.scope == scope, IdempotencyRow.key == key)
+            select(IdempotencyRow)
+            .where(IdempotencyRow.scope == scope, IdempotencyRow.key == key)
+            .execution_options(populate_existing=True)
         )
 
     @staticmethod
@@ -55,6 +56,7 @@ class SqlIdempotencyStore:
             state=RecordState(row.state),
             created_at=row.created_at,
             response=resp,
+            claimed_at=row.claimed_at,
         )
 
     def get(self, scope: str, key: str) -> IdempotencyRecord | None:
@@ -72,29 +74,49 @@ class SqlIdempotencyStore:
                         fingerprint=record.fingerprint,
                         state=record.state.value,
                         created_at=record.created_at,
+                        claimed_at=record.claimed_at,
                     )
                 )
         except IntegrityError:
             return False
         return True
 
-    def save(self, record: IdempotencyRecord) -> None:
-        row = self._row(record.scope, record.key)
-        if row is None:
-            row = IdempotencyRow(scope=record.scope, key=record.key)
-            self.s.add(row)
-        row.fingerprint = record.fingerprint
-        row.state = record.state.value
-        row.created_at = record.created_at
-        row.status_code = record.response.status_code if record.response else None
-        row.body = dict(record.response.body) if record.response else None
-        self.s.flush()
+    @staticmethod
+    def _still(old: IdempotencyRecord) -> tuple[ColumnElement[bool], ...]:
+        """WHERE clause for "the row is still the record I read"."""
+        return (
+            IdempotencyRow.scope == old.scope,
+            IdempotencyRow.key == old.key,
+            IdempotencyRow.fingerprint == old.fingerprint,
+            IdempotencyRow.state == old.state.value,
+            IdempotencyRow.created_at == old.created_at,
+            IdempotencyRow.claimed_at == old.claimed_at,
+        )
 
-    def delete(self, scope: str, key: str) -> None:
-        row = self._row(scope, key)
-        if row is not None:
-            self.s.delete(row)
-            self.s.flush()
+    def replace_if_unchanged(self, old: IdempotencyRecord, new: IdempotencyRecord) -> bool:
+        # One UPDATE statement: check and write cannot be separated by another writer.
+        result = self.s.execute(
+            update(IdempotencyRow)
+            .where(*self._still(old))
+            .values(
+                fingerprint=new.fingerprint,
+                state=new.state.value,
+                created_at=new.created_at,
+                claimed_at=new.claimed_at,
+                status_code=new.response.status_code if new.response else None,
+                body=dict(new.response.body) if new.response else null(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return cast("CursorResult[Any]", result).rowcount == 1
+
+    def delete_if_unchanged(self, old: IdempotencyRecord) -> bool:
+        result = self.s.execute(
+            delete(IdempotencyRow)
+            .where(*self._still(old))
+            .execution_options(synchronize_session=False)
+        )
+        return cast("CursorResult[Any]", result).rowcount == 1
 
 
 # ------------------------------------------------------------------ audit
