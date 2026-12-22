@@ -1,7 +1,7 @@
-"""Tests for core/audit.py. xfail until implemented."""
+"""Tests for core/audit.py."""
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from hypothesis import given
@@ -12,10 +12,11 @@ from agentspend.core.audit import (
     append,
     canonical_bytes,
     compute_hash,
+    next_event,
     verify_chain,
 )
 
-pytestmark = [pytest.mark.core, pytest.mark.xfail(reason="core: not implemented yet", strict=False)]
+pytestmark = pytest.mark.core
 
 T0 = datetime(2026, 10, 21, 12, tzinfo=UTC)
 
@@ -140,3 +141,57 @@ def test_any_single_payload_edit_is_detected(n, data):
     chain[i] = replace(chain[i], payload={"i": -1})
     r = verify_chain(chain)
     assert not r.ok and r.first_bad_seq == i
+
+
+# ------------------------------------------------------------------ added with the implementation
+BASE = dict(seq=0, at=T0, actor="x", action="y", payload={}, prev_hash=GENESIS_HASH)
+
+
+def test_canonical_encoding_is_pinned():
+    """Changing the encoding would invalidate every stored hash, so freeze one example."""
+    got = canonical_bytes(**{**BASE, "payload": {"b": "£", "a": [1, None, True]}})
+    want = (
+        '[0,"2026-10-21T12:00:00.000000+00:00","x","y",{"a":[1,null,true],"b":"£"},"'
+        + GENESIS_HASH
+        + '"]'
+    )
+    assert got == want.encode("utf-8")
+
+
+def test_same_instant_in_another_zone_hashes_the_same():
+    bst = T0.astimezone(timezone(timedelta(hours=1)))
+    assert compute_hash(**BASE) == compute_hash(**{**BASE, "at": bst})
+
+
+def test_field_boundaries_are_unambiguous():
+    a = compute_hash(**{**BASE, "actor": "ab", "action": "c"})
+    b = compute_hash(**{**BASE, "actor": "a", "action": "bc"})
+    assert a != b
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{"amount": 8.5}, {"deep": [{"x": 1.0}]}, {"n": float("nan")}, {1: "int key"}],
+)
+def test_ambiguous_payloads_rejected(payload):
+    with pytest.raises(ValueError):
+        canonical_bytes(**{**BASE, "payload": payload})
+
+
+def test_verify_reports_an_unencodable_event_instead_of_crashing():
+    chain = build(3)
+    chain[1] = replace(chain[1], payload={"i": 1.5})
+    r = verify_chain(chain)
+    assert not r.ok and r.first_bad_seq == 1 and r.checked == 1 and "float" in (r.reason or "")
+
+
+def test_append_does_not_mutate_and_matches_next_event():
+    chain = build(2)
+    kw = dict(at=T0, actor="a", action="b", payload={})
+    assert append(chain, **kw) == next_event(chain[-1], **kw)
+    assert len(chain) == 2
+
+
+def test_cutting_the_tail_is_not_detected():
+    """A known limit, written down as a test: only an external head hash catches this."""
+    assert verify_chain(build(5)[:3]).ok
