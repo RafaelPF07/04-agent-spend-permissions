@@ -4,6 +4,7 @@ Commands:
     serve         run the API and dashboard on http://127.0.0.1:8000
     seed          create a demo owner, agent and mandate; prints API keys ONCE
     demo          run the scripted fake agent against a running server
+    recover       finish payments that a crash left half-done (also runs on serve)
     verify-audit  recompute the audit hash chain and report
 """
 
@@ -12,6 +13,7 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from datetime import timedelta
 
 from agentspend.config import get_settings
 
@@ -21,7 +23,12 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     from agentspend.api.app import create_app
 
-    uvicorn.run(create_app(), host=args.host, port=args.port, log_level="info")
+    app = create_app()
+    # Payments left half-done by a crash. Age 0: nothing can be running before we start.
+    # (Finishing a payment that another process is working on is harmless anyway.)
+    for payment_id, status in app.state.payments.recover_in_flight(older_than=timedelta(0)):
+        logging.getLogger("agentspend").warning("recovered %s -> %s", payment_id, status)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
 
 
@@ -37,8 +44,6 @@ def _cmd_seed(_: argparse.Namespace) -> int:
     print(f"  owner id   {res.owner_id}\n  OWNER KEY  {res.owner_key}")
     print(f"  agent id   {res.agent_id}\n  AGENT KEY  {res.agent_key}")
     print(f"  mandate    {res.mandate_id}")
-    for w in res.warnings:
-        print(f"  WARNING: {w}")
     return 0
 
 
@@ -46,6 +51,16 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     from agentspend.demo.agent import print_table, run
 
     print_table(run(args.base_url, args.agent_key))
+    return 0
+
+
+def _cmd_recover(_: argparse.Namespace) -> int:
+    from agentspend.api.app import create_app
+
+    done = create_app().state.payments.recover_in_flight()
+    for payment_id, status in done:
+        print(f"{payment_id} -> {status}")
+    print(f"{len(done)} stuck payment(s) found")
     return 0
 
 
@@ -76,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--base-url", default="http://127.0.0.1:8000")
     d.add_argument("--agent-key", required=True)
     d.set_defaults(fn=_cmd_demo)
+    sub.add_parser("recover").set_defaults(fn=_cmd_recover)
     sub.add_parser("verify-audit").set_defaults(fn=_cmd_verify)
     args = p.parse_args(argv)
     return int(args.fn(args))

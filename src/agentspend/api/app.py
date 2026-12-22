@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from agentspend import __version__
@@ -20,6 +21,7 @@ from agentspend.payments.provider import (
     FakeProvider,
     PaymentProvider,
     ProviderError,
+    ProviderOutcomeUnknownError,
     StripeProvider,
 )
 from agentspend.services.payments import InvalidStateError, NotFoundError, PaymentService
@@ -86,10 +88,6 @@ def _err(status: int, error: str, detail: str | None = None) -> JSONResponse:
 
 
 def _install_error_handlers(app: FastAPI) -> None:
-    @app.exception_handler(NotImplementedError)
-    async def _not_impl(_: Request, exc: NotImplementedError) -> JSONResponse:
-        return _err(501, "core_not_implemented", str(exc))
-
     @app.exception_handler(idem.InvalidKeyError)
     async def _bad_key(_: Request, exc: idem.InvalidKeyError) -> JSONResponse:
         return _err(400, "invalid_idempotency_key", str(exc))
@@ -109,6 +107,16 @@ def _install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(InvalidStateError)
     async def _state(_: Request, exc: InvalidStateError) -> JSONResponse:
         return _err(409, "invalid_state", str(exc))
+
+    @app.exception_handler(ProviderOutcomeUnknownError)
+    async def _prov_unknown(_: Request, exc: ProviderOutcomeUnknownError) -> JSONResponse:
+        log.warning("provider outcome unknown: %s", exc)
+        return _err(503, "provider_outcome_unknown", "retry later with the same Idempotency-Key")
+
+    @app.exception_handler(OperationalError)
+    async def _db_busy(_: Request, exc: OperationalError) -> JSONResponse:
+        log.warning("database unavailable: %s", exc.orig)
+        return _err(503, "database_busy", "retry later with the same Idempotency-Key")
 
     @app.exception_handler(ProviderError)
     async def _prov(_: Request, exc: ProviderError) -> JSONResponse:

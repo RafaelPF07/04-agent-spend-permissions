@@ -36,7 +36,14 @@ class ProviderHold:
 
 
 class ProviderError(Exception):
-    pass
+    """The provider refused, and nothing happened there."""
+
+
+class ProviderOutcomeUnknownError(ProviderError):
+    """Timeout, dropped connection or 5xx: the provider may or may not have acted.
+
+    Never treat this as a failure. Repeat the call with the SAME idempotency key to find out.
+    """
 
 
 class PaymentProvider(Protocol):
@@ -151,6 +158,12 @@ class StripeProvider:
         self._client = stripe.StripeClient(api_key)
         self._pm = test_payment_method
 
+    def _error(self, exc: Exception) -> ProviderError:
+        unclear = (self._stripe.APIConnectionError, self._stripe.APIError)
+        if isinstance(exc, unclear) or getattr(exc, "http_status", None) in (409, 429):
+            return ProviderOutcomeUnknownError(str(exc))
+        return ProviderError(str(exc))
+
     def _to_hold(self, pi: Any, amount: Money) -> ProviderHold:
         status = pi.status
         if status == "requires_capture":
@@ -184,7 +197,7 @@ class StripeProvider:
             ref = pi_obj.get("id", "unknown") if isinstance(pi_obj, dict) else "unknown"
             return ProviderHold(ref, "declined", amount, decline_code=exc.code)
         except self._stripe.StripeError as exc:
-            raise ProviderError(str(exc)) from exc
+            raise self._error(exc) from exc
         return self._to_hold(pi, amount)
 
     def capture(self, ref: str, *, amount: Money | None, idempotency_key: str) -> ProviderHold:
@@ -196,7 +209,7 @@ class StripeProvider:
                 ref, params=params, options={"idempotency_key": idempotency_key}
             )
         except self._stripe.StripeError as exc:
-            raise ProviderError(str(exc)) from exc
+            raise self._error(exc) from exc
         return self._to_hold(pi, Money(int(pi.amount), str(pi.currency)))
 
     def cancel(self, ref: str, *, idempotency_key: str) -> ProviderHold:
@@ -205,5 +218,5 @@ class StripeProvider:
                 ref, options={"idempotency_key": idempotency_key}
             )
         except self._stripe.StripeError as exc:
-            raise ProviderError(str(exc)) from exc
+            raise self._error(exc) from exc
         return self._to_hold(pi, Money(int(pi.amount), str(pi.currency)))

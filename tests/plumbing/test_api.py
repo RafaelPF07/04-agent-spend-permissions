@@ -90,12 +90,3 @@ def test_payment_body_validated_before_core(ctx):
         "/v1/agent/payments", json={"merchant_id": "tesco", "amount_minor": 8.5}, headers=h
     )
     assert r.status_code == 422
-
-
-def test_core_not_implemented_maps_to_501_not_500(ctx):
-    """While core is a stub the API says so clearly. Delete this test once core is done."""
-    h = {**ctx.agent_h, "Idempotency-Key": "k-2"}
-    r = ctx.client.post(
-        "/v1/agent/payments", json={"merchant_id": "tesco", "amount_minor": 850}, headers=h
-    )
-    assert r.status_code in (501, 201, 202, 403)

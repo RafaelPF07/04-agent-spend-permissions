@@ -58,6 +58,7 @@ class ActiveHoursSpec(_Strict):
     start: time
     end: time
     tz: str = "Europe/London"
+    # Midnight-wrapping windows belong to the day they open (22:00-02:00 on [4] = Fri night).
     weekdays: list[Annotated[int, Field(ge=0, le=6)]] = Field(
         default_factory=lambda: list(range(7))
     )
@@ -70,6 +71,14 @@ class ActiveHoursSpec(_Strict):
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError(f"unknown time zone {v}") from exc
         return v
+
+    @model_validator(mode="after")
+    def _window_makes_sense(self) -> ActiveHoursSpec:
+        if self.start.tzinfo or self.end.tzinfo:
+            raise ValueError("start and end are local times; put the zone in tz")
+        if self.start == self.end:
+            raise ValueError("start equals end, which is an empty window")
+        return self
 
 
 class MandateSpec(_Strict):
@@ -156,7 +165,17 @@ class AuthoriseRequest(_Strict):
     _cur = field_validator("currency")(_check_currency)
 
 
-PaymentStatus = Literal["pending_approval", "authorised", "denied", "captured", "voided", "failed"]
+PaymentStatus = Literal[
+    "pending_approval",
+    "authorising",
+    "authorised",
+    "denied",
+    "capturing",
+    "captured",
+    "voiding",
+    "voided",
+    "failed",
+]
 
 
 class PaymentOut(BaseModel):

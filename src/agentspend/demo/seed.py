@@ -7,8 +7,6 @@ Default mandate (the project's running example):
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -21,9 +19,7 @@ from agentspend.payments.provider import FakeProvider
 from agentspend.schemas import MandateSpec, RollingLimitSpec
 from agentspend.services.mapping import spec_to_rules
 from agentspend.services.payments import PaymentService
-from agentspend.services.stores import AuditSink, ChainedAuditSink, MemoryAuditSink
-
-log = logging.getLogger("agentspend.seed")
+from agentspend.services.stores import ChainedAuditSink
 
 
 @dataclass
@@ -33,7 +29,6 @@ class SeedResult:
     agent_id: str
     agent_key: str
     mandate_id: str
-    warnings: list[str]
 
 
 def demo_spec(agent_id: str, now: datetime) -> MandateSpec:
@@ -50,12 +45,7 @@ def demo_spec(agent_id: str, now: datetime) -> MandateSpec:
     )
 
 
-def _memory_sink(_: Session) -> AuditSink:
-    return MemoryAuditSink()
-
-
 def seed(sessions: sessionmaker[Session]) -> SeedResult:
-    warnings: list[str] = []
     now = datetime.now(UTC)
     owner_key = generate_api_key(KeyKind.OWNER)
     agent_key = generate_api_key(KeyKind.AGENT)
@@ -82,25 +72,13 @@ def seed(sessions: sessionmaker[Session]) -> SeedResult:
         s.add(agent)
         s.flush()
         s.add(mandate)
-
-    audit_factory: Callable[[Session], AuditSink] = ChainedAuditSink
-    try:
-        with session_scope(sessions) as s:
-            ChainedAuditSink(s).record(
-                actor="system",
-                action="seed",
-                payload={"owner_id": owner.id, "agent_id": agent.id, "mandate_id": mandate.id},
-            )
-    except NotImplementedError:
-        warnings.append("core.audit not implemented yet: seeded WITHOUT audit events")
-        audit_factory = _memory_sink
-
-    try:
-        svc = PaymentService(
-            sessions=sessions, provider=FakeProvider(), audit_factory=audit_factory
+        s.flush()
+        ChainedAuditSink(s).record(
+            actor="system",
+            action="seed",
+            payload={"owner_id": owner.id, "agent_id": agent.id, "mandate_id": mandate.id},
         )
-        svc.top_up(owner.id, Money(10_000, "GBP"))
-    except NotImplementedError:
-        warnings.append("core.ledger not implemented yet: wallet NOT funded in the ledger")
-
-    return SeedResult(owner.id, owner_key, agent.id, agent_key, mandate.id, warnings)
+    PaymentService(sessions=sessions, provider=FakeProvider()).top_up(
+        owner.id, Money(10_000, "GBP")
+    )
+    return SeedResult(owner.id, owner_key, agent.id, agent_key, mandate.id)

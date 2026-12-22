@@ -1,7 +1,8 @@
 """Stripe webhook endpoint. PLUMBING (implemented).
 
-Order of operations: verify signature on the raw body -> dedupe by event id -> act ->
-return 2xx quickly. Unknown event types are recorded and acknowledged.
+Order of operations: verify signature on the raw body -> dedupe by event id and act in ONE
+transaction -> return 2xx quickly. If anything fails, the dedupe row rolls back with the
+work, so Stripe's retry is processed. Unknown event types are recorded and acknowledged.
 """
 
 from __future__ import annotations
@@ -9,10 +10,10 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy.exc import IntegrityError
+from fastapi.concurrency import run_in_threadpool
 
-from agentspend.db import WebhookEventRow, session_scope
 from agentspend.payments.webhooks import WebhookVerificationError, verify_and_parse
+from agentspend.services.payments import PaymentService
 
 router = APIRouter(prefix="/v1/webhooks", tags=["webhooks"])
 
@@ -26,24 +27,10 @@ async def stripe_webhook(request: Request) -> dict[str, Any]:
     except WebhookVerificationError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    event_id = str(event.get("id"))
-    event_type = str(event.get("type"))
-    try:
-        with session_scope(request.app.state.sessions) as s:
-            s.add(WebhookEventRow(event_id=event_id, type=event_type, payload=event))
-    except IntegrityError:
+    # This route is async (it needs the raw body), so blocking database work goes to a thread;
+    # waiting for the write lock on the event loop would freeze every other request.
+    payments: PaymentService = request.app.state.payments
+    duplicate, acted = await run_in_threadpool(payments.on_provider_event, event)
+    if duplicate:
         return {"received": True, "duplicate": True}
-
-    obj = event.get("data", {}).get("object", {})
-    acted = False
-    try:
-        if event_type == "payment_intent.canceled" and isinstance(obj, dict) and obj.get("id"):
-            acted = request.app.state.payments.on_provider_canceled(str(obj["id"]))
-    except Exception:
-        # Forget the event so Stripe's retry is processed, then return 500.
-        with session_scope(request.app.state.sessions) as s:
-            row = s.get(WebhookEventRow, event_id)
-            if row is not None:
-                s.delete(row)
-        raise
     return {"received": True, "duplicate": False, "acted": acted}

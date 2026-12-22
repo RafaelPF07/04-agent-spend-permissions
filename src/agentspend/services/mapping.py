@@ -61,13 +61,19 @@ def row_to_mandate(row: MandateRow) -> Mandate:
     )
 
 
-COUNTED_STATUSES = ("authorised", "captured")
+# In-flight payments count in full: until the provider answers, assume the money is gone.
+IN_FLIGHT_STATUSES = ("authorising", "capturing", "voiding")
+COUNTED_STATUSES = ("authorised", "captured", *IN_FLIGHT_STATUSES)
 
 
 def attempt_to_prior_spend(a: PaymentAttempt) -> PriorSpend:
     amount = a.captured_minor if a.status == "captured" and a.captured_minor else a.amount_minor
     return PriorSpend(
-        amount=Money(amount, a.currency), at=a.created_at, mandate_id=a.mandate_id or ""
+        amount=Money(amount, a.currency),
+        # Not created_at: a request approved days later must use up the window it was
+        # approved in, or old pending requests would bypass the rolling cap.
+        at=a.counted_at or a.created_at,
+        mandate_id=a.mandate_id or "",
     )
 
 

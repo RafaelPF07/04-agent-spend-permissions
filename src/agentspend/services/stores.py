@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -134,20 +135,21 @@ class MemoryAuditSink:
         self.events.append((actor, action, dict(payload)))
 
 
+def _to_event(r: AuditEventRow) -> core_audit.AuditEvent:
+    return core_audit.AuditEvent(
+        seq=r.seq,
+        at=r.at,
+        actor=r.actor,
+        action=r.action,
+        payload=r.payload,
+        prev_hash=r.prev_hash,
+        hash=r.hash,
+    )
+
+
 def load_chain(session: Session) -> list[core_audit.AuditEvent]:
     rows = session.scalars(select(AuditEventRow).order_by(AuditEventRow.seq)).all()
-    return [
-        core_audit.AuditEvent(
-            seq=r.seq,
-            at=r.at,
-            actor=r.actor,
-            action=r.action,
-            payload=r.payload,
-            prev_hash=r.prev_hash,
-            hash=r.hash,
-        )
-        for r in rows
-    ]
+    return [_to_event(r) for r in rows]
 
 
 class ChainedAuditSink:
@@ -157,11 +159,11 @@ class ChainedAuditSink:
         self.s = session
 
     def record(self, *, actor: str, action: str, payload: Mapping[str, Any]) -> None:
-        # Loads the whole chain: fine at demo scale (thousands of rows). The seq primary
-        # key means two concurrent appends cannot both take the same position; the loser
-        # gets an IntegrityError and its transaction rolls back.
-        chain = load_chain(self.s)
-        ev = core_audit.append(chain, at=utcnow(), actor=actor, action=action, payload=payload)
+        # Only the newest event is needed. The caller's transaction holds the write lock, so
+        # two appends cannot pick the same seq; the primary key is the backstop if they do.
+        row = self.s.scalar(select(AuditEventRow).order_by(AuditEventRow.seq.desc()).limit(1))
+        last = None if row is None else _to_event(row)
+        ev = core_audit.next_event(last, at=utcnow(), actor=actor, action=action, payload=payload)
         self.s.add(
             AuditEventRow(
                 seq=ev.seq,
@@ -190,41 +192,38 @@ class SqlLedger:
             self.s.add(AccountRow(code=code, type=type_.value, currency=currency))
             self.s.flush()
 
+    @staticmethod
+    def _account(a: AccountRow) -> core_ledger.Account:
+        return core_ledger.Account(a.code, core_ledger.AccountType(a.type), a.currency)
+
+    @staticmethod
+    def _posting(p: PostingRow) -> core_ledger.Posting:
+        return core_ledger.Posting(
+            p.account, core_ledger.Direction(p.direction), Money(p.amount_minor, p.currency)
+        )
+
     def load(self) -> core_ledger.Ledger:
-        accounts = [
-            core_ledger.Account(a.code, core_ledger.AccountType(a.type), a.currency)
-            for a in self.s.scalars(select(AccountRow)).all()
-        ]
-        ledger = core_ledger.Ledger(accounts)
-        entries = self.s.scalars(select(JournalEntryRow).order_by(JournalEntryRow.occurred_at))
-        for e in entries.all():
-            postings = self.s.scalars(
-                select(PostingRow).where(PostingRow.entry_id == e.id).order_by(PostingRow.id)
-            ).all()
+        """Replay the whole journal through core, which re-checks every entry on the way."""
+        ledger = core_ledger.Ledger(self._account(a) for a in self.s.scalars(select(AccountRow)))
+        postings: dict[str, list[core_ledger.Posting]] = defaultdict(list)
+        for p in self.s.scalars(select(PostingRow).order_by(PostingRow.id)):
+            postings[p.entry_id].append(self._posting(p))
+        for e in self.s.scalars(select(JournalEntryRow).order_by(JournalEntryRow.occurred_at)):
             ledger.post(
                 core_ledger.JournalEntry(
                     id=e.id,
                     occurred_at=e.occurred_at,
                     description=e.description,
                     reference=e.reference,
-                    postings=tuple(
-                        core_ledger.Posting(
-                            p.account,
-                            core_ledger.Direction(p.direction),
-                            Money(p.amount_minor, p.currency),
-                        )
-                        for p in postings
-                    ),
+                    postings=tuple(postings[e.id]),
                 )
             )
         return ledger
 
     def post(self, entry: core_ledger.JournalEntry) -> None:
         core_ledger.validate_entry(entry)  # core decides; we only persist valid entries
-        for p in entry.postings:
-            acct = self.s.get(AccountRow, p.account)
-            if acct is None:
-                raise core_ledger.UnknownAccountError(p.account)
+        rows = (self.s.get(AccountRow, code) for code in {p.account for p in entry.postings})
+        core_ledger.check_accounts(entry, {r.code: self._account(r) for r in rows if r})
         self.s.add(
             JournalEntryRow(
                 id=entry.id,

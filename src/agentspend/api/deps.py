@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from agentspend.auth import KeyKind, hash_api_key, kind_of, parse_bearer
-from agentspend.db import Agent, Owner
+from agentspend.db import Agent, Owner, session_scope
 from agentspend.services.payments import PaymentService
 
 
@@ -20,16 +20,13 @@ def get_sessions(request: Request) -> sessionmaker[Session]:
 
 
 def get_session(request: Request) -> Iterator[Session]:
-    factory: sessionmaker[Session] = request.app.state.sessions
-    session = factory()
-    try:
+    """A read-only snapshot. To write, use ``session_scope(sessions)`` inside the handler.
+
+    Never hold the write lock in a dependency: FastAPI may need a free worker thread to
+    run the cleanup, while every worker thread is waiting for that same lock.
+    """
+    with session_scope(get_sessions(request), read_only=True) as session:
         yield session
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    finally:
-        session.close()
 
 
 def get_payments(request: Request) -> PaymentService:
@@ -38,6 +35,7 @@ def get_payments(request: Request) -> PaymentService:
 
 
 SessionDep = Annotated[Session, Depends(get_session)]
+SessionsDep = Annotated[sessionmaker[Session], Depends(get_sessions)]
 PaymentsDep = Annotated[PaymentService, Depends(get_payments)]
 
 _UNAUTH = HTTPException(
@@ -54,21 +52,25 @@ def _token(authorization: str | None, expected: KeyKind) -> str:
     return token
 
 
+# Both look the caller up in their own short transaction, so a request holds no database
+# connection while it waits for the write lock.
 def current_owner(
-    session: SessionDep, authorization: Annotated[str | None, Header()] = None
+    sessions: SessionsDep, authorization: Annotated[str | None, Header()] = None
 ) -> Owner:
     token = _token(authorization, KeyKind.OWNER)
-    owner = session.scalar(select(Owner).where(Owner.api_key_hash == hash_api_key(token)))
+    with session_scope(sessions, read_only=True) as s:
+        owner = s.scalar(select(Owner).where(Owner.api_key_hash == hash_api_key(token)))
     if owner is None:
         raise _UNAUTH
     return owner
 
 
 def current_agent(
-    session: SessionDep, authorization: Annotated[str | None, Header()] = None
+    sessions: SessionsDep, authorization: Annotated[str | None, Header()] = None
 ) -> Agent:
     token = _token(authorization, KeyKind.AGENT)
-    agent = session.scalar(select(Agent).where(Agent.api_key_hash == hash_api_key(token)))
+    with session_scope(sessions, read_only=True) as s:
+        agent = s.scalar(select(Agent).where(Agent.api_key_hash == hash_api_key(token)))
     if agent is None:
         raise _UNAUTH
     return agent

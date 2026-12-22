@@ -9,18 +9,26 @@ Ledger postings (see core/ledger.py for the chart of accounts):
       remainder   Dr agent:{a}:holds            Cr owner:{o}:wallet          (hold - X)
     void/expire   Dr agent:{a}:holds            Cr owner:{o}:wallet          (hold)
 
-Transactions: the idempotency claim is committed in its own transaction BEFORE the
-work starts, so a concurrent retry sees IN_PROGRESS and gets 409. If the work raises,
-the claim is abandoned so the client can retry. The provider call uses a key derived
-from the client's key, so a retry after a crash replays at Stripe instead of creating
-a second hold.
+Every action that touches the provider runs in three short transactions:
+
+    1. claim    (authorise only) core.idempotency.begin; a concurrent retry now gets 409
+    2. reserve  decide under the write lock and commit an IN-FLIGHT status: authorising,
+                capturing or voiding. From here the money counts as spent.
+       ... provider call, holding no database lock ...
+    3. settle   write the ledger entry, final status, audit event and stored response
+
+A crash between any two steps leaves a row saying what was being attempted. Repeating the
+provider call with the same key (derived from the payment id) returns the original result,
+so whoever finds the row, a client retry or ``recover_in_flight``, can finish the job.
+Settling is a no-op if somebody else already did it.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -31,13 +39,25 @@ from agentspend.auth import new_id
 from agentspend.core import idempotency as idem
 from agentspend.core import policy
 from agentspend.core.ledger import AccountType
-from agentspend.db import Agent, MandateRow, PaymentAttempt, session_scope, utcnow
+from agentspend.db import (
+    Agent,
+    MandateRow,
+    PaymentAttempt,
+    WebhookEventRow,
+    session_scope,
+    utcnow,
+)
 from agentspend.money import Money
-from agentspend.payments.provider import PaymentProvider, ProviderError
+from agentspend.payments.provider import (
+    PaymentProvider,
+    ProviderError,
+    ProviderOutcomeUnknownError,
+)
 from agentspend.schemas import AuthoriseRequest
 from agentspend.services import killswitch
 from agentspend.services.mapping import (
     COUNTED_STATUSES,
+    IN_FLIGHT_STATUSES,
     attempt_to_out,
     attempt_to_prior_spend,
     row_to_mandate,
@@ -45,19 +65,34 @@ from agentspend.services.mapping import (
 from agentspend.services.stores import AuditSink, ChainedAuditSink, SqlIdempotencyStore, SqlLedger
 from agentspend.services.stores import entry as two_leg
 
-CLEARING = "platform:stripe_clearing"
+log = logging.getLogger("agentspend.payments")
 
 
-def wallet(owner_id: str) -> str:
-    return f"owner:{owner_id}:wallet"
+def _code(base: str, currency: str) -> str:
+    """One account holds one currency. GBP uses the bare name from the chart of accounts;
+    others get a suffix, so an owner can hold a GBP wallet and a EUR wallet."""
+    return base if currency == "GBP" else f"{base}:{currency}"
 
 
-def holds(agent_id: str) -> str:
-    return f"agent:{agent_id}:holds"
+def clearing(currency: str) -> str:
+    return _code("platform:stripe_clearing", currency)
 
 
-def payable(merchant_id: str) -> str:
-    return f"merchant:{merchant_id}:payable"
+def wallet(owner_id: str, currency: str) -> str:
+    return _code(f"owner:{owner_id}:wallet", currency)
+
+
+def holds(agent_id: str, currency: str) -> str:
+    return _code(f"agent:{agent_id}:holds", currency)
+
+
+def payable(merchant_id: str, currency: str) -> str:
+    return _code(f"merchant:{merchant_id}:payable", currency)
+
+
+def _scope(agent_id: str) -> str:
+    """Idempotency scope and audit actor for an agent."""
+    return f"agent:{agent_id}"
 
 
 STATUS_HTTP = {
@@ -65,8 +100,6 @@ STATUS_HTTP = {
     "pending_approval": 202,
     "denied": 403,
     "failed": 402,
-    "captured": 200,
-    "voided": 200,
 }
 
 
@@ -90,41 +123,54 @@ class PaymentService:
         self, agent_id: str, req: AuthoriseRequest, idempotency_key: str | None
     ) -> tuple[int, dict[str, Any]]:
         key = idem.validate_key(idempotency_key)
-        scope = f"agent:{agent_id}"
+        scope = _scope(agent_id)
         fp = idem.fingerprint("POST", "/v1/agent/payments", req.model_dump(mode="json"))
 
-        with session_scope(self.sessions) as s:  # transaction 1: claim the key
+        with session_scope(self.sessions) as s:  # 1. claim
             started = idem.begin(
                 SqlIdempotencyStore(s), scope=scope, key=key, request_fingerprint=fp, now=self.now()
             )
-        if not started.is_new:
-            assert started.replay is not None
+        if started.replay is not None:
             return started.replay.status_code, dict(started.replay.body)
+        claim = started.claim
+        assert claim is not None
 
         try:
-            with session_scope(self.sessions) as s:  # transaction 2: do the work
-                status, body = self._authorise(s, agent_id, req, key)
-                idem.complete(
-                    SqlIdempotencyStore(s),
-                    scope=scope,
-                    key=key,
-                    response=idem.StoredResponse(status, body),
-                )
+            with session_scope(self.sessions) as s:  # 2. reserve
+                payment_id = self._reserve(s, agent_id, req, claim)
         except Exception:
-            with session_scope(self.sessions) as s:
-                idem.abandon(SqlIdempotencyStore(s), scope=scope, key=key)
+            # Nothing was reserved, so free the key. After a takeover we cannot be sure the
+            # first holder reserved nothing; keep the claim and let its lease run out.
+            if not started.taken_over:
+                with session_scope(self.sessions) as s:
+                    idem.abandon(SqlIdempotencyStore(s), scope=scope, key=key, claim=claim)
             raise
-        return status, body
 
-    def _authorise(
-        self, s: Session, agent_id: str, req: AuthoriseRequest, key: str
-    ) -> tuple[int, dict[str, Any]]:
+        self._finish_hold(payment_id, actor=scope)  # provider call, then 3. settle
+        with session_scope(self.sessions, read_only=True) as s:
+            stored = SqlIdempotencyStore(s).get(scope, key)
+        assert stored is not None and stored.response is not None
+        return stored.response.status_code, dict(stored.response.body)
+
+    def _reserve(
+        self, s: Session, agent_id: str, req: AuthoriseRequest, claim: idem.IdempotencyRecord
+    ) -> str:
+        """Decide and record. Returns the payment id, whatever the decision was."""
+        earlier = s.scalar(
+            select(PaymentAttempt).where(
+                PaymentAttempt.agent_id == agent_id,
+                PaymentAttempt.idempotency_key == claim.key,
+                PaymentAttempt.claim_created_at == claim.created_at,
+            )
+        )
+        if earlier is not None:  # a previous holder of this claim got this far, then died
+            return earlier.id
         agent = s.get(Agent, agent_id)
         if agent is None:
             raise NotFoundError(agent_id)
         merchant = merchants.lookup(req.merchant_id)  # category from registry, not the agent
         amount = Money(req.amount_minor, req.currency)
-        now = self.now()
+        now = self.now()  # read under the write lock, so it is later than every counted spend
         result = self._evaluate(s, agent, merchant, amount, now, req.description)
 
         attempt = PaymentAttempt(
@@ -141,17 +187,18 @@ class PaymentService:
             reasons=[r.value for r in result.reasons],
             trace=list(result.trace),
             created_at=now,
+            idempotency_key=claim.key,
+            claim_created_at=claim.created_at,
         )
-        s.add(attempt)
-        s.flush()
-        audit = self.audit_factory(s)
-
         if result.decision is policy.Decision.APPROVE:
-            self._place_hold(s, agent, attempt, provider_key=f"{agent.id}:{key}:hold")
+            self._start(attempt, "authorising")
+            attempt.counted_at = now
         elif result.decision is policy.Decision.REQUIRE_APPROVAL:
             attempt.status = "pending_approval"
-        audit.record(
-            actor=f"agent:{agent.id}",
+        s.add(attempt)
+        s.flush()
+        self.audit_factory(s).record(
+            actor=_scope(agent.id),
             action=f"payment.{attempt.status}",
             payload={
                 "payment_id": attempt.id,
@@ -161,8 +208,28 @@ class PaymentService:
                 "reasons": attempt.reasons,
             },
         )
-        s.flush()
-        return STATUS_HTTP[attempt.status], attempt_to_out(attempt).model_dump(mode="json")
+        if attempt.status != "authorising":
+            self._store_response(s, attempt)
+        return attempt.id
+
+    def _start(self, attempt: PaymentAttempt, in_flight_status: str) -> None:
+        attempt.status = in_flight_status
+        attempt.in_flight_since = self.now()
+
+    @staticmethod
+    def _store_response(s: Session, attempt: PaymentAttempt) -> None:
+        """Complete the idempotency claim this payment came from, if it is still open."""
+        store = SqlIdempotencyStore(s)
+        scope, key = _scope(attempt.agent_id), attempt.idempotency_key
+        rec = store.get(scope, key) if key else None
+        if (
+            rec is not None
+            and rec.state is idem.RecordState.IN_PROGRESS
+            and rec.created_at == attempt.claim_created_at
+        ):
+            body = attempt_to_out(attempt).model_dump(mode="json")
+            response = idem.StoredResponse(STATUS_HTTP[attempt.status], body)
+            idem.complete(store, scope=scope, key=rec.key, response=response)
 
     def _evaluate(
         self,
@@ -172,7 +239,6 @@ class PaymentService:
         amount: Money,
         now: datetime,
         description: str,
-        exclude_payment: str | None = None,
     ) -> policy.PolicyResult:
         mandates = [
             row_to_mandate(r)
@@ -184,7 +250,7 @@ class PaymentService:
                 PaymentAttempt.status.in_(COUNTED_STATUSES),
             )
         ).all()
-        history = [attempt_to_prior_spend(a) for a in history_rows if a.id != exclude_payment]
+        history = [attempt_to_prior_spend(a) for a in history_rows]
         spend = policy.SpendRequest(
             agent_id=agent.id,
             merchant_id=merchant.id,
@@ -197,48 +263,99 @@ class PaymentService:
             mandates, spend, history, kill_switch_on=killswitch.is_blocked(s, agent)
         )
 
-    def _place_hold(
-        self, s: Session, agent: Agent, attempt: PaymentAttempt, *, provider_key: str
-    ) -> None:
-        amount = Money(attempt.amount_minor, attempt.currency)
+    def _snapshot(self, payment_id: str) -> PaymentAttempt:
+        with session_scope(self.sessions, read_only=True) as s:
+            attempt = s.get(PaymentAttempt, payment_id)
+        if attempt is None:
+            raise NotFoundError(payment_id)
+        return attempt
+
+    def _finish_hold(self, payment_id: str, *, actor: str) -> None:
+        """authorising -> authorised | failed. Safe to call twice, or from two places."""
+        a = self._snapshot(payment_id)
+        if a.status != "authorising":
+            return
+        amount = Money(a.amount_minor, a.currency)
+        ref, problem = None, None
         try:
             hold = self.provider.create_hold(
                 amount,
-                idempotency_key=provider_key,
-                metadata={"payment_id": attempt.id, "agent_id": agent.id},
+                idempotency_key=f"{a.id}:hold",
+                metadata={"payment_id": a.id, "agent_id": a.agent_id},
             )
+        except ProviderOutcomeUnknownError:
+            raise  # stay in flight: the hold may exist, so the money must stay reserved
         except ProviderError as exc:
-            attempt.status = "failed"
-            attempt.trace = [*attempt.trace, f"provider error: {exc}"]
-            return
-        attempt.provider_ref = hold.ref
-        if hold.status != "requires_capture":
-            attempt.status = "failed"
-            attempt.trace = [*attempt.trace, f"provider declined: {hold.decline_code}"]
-            return
-        attempt.status = "authorised"
+            problem = f"provider error: {exc}"
+        else:
+            ref = hold.ref
+            if hold.status != "requires_capture":
+                problem = f"provider declined: {hold.decline_code}"
+
+        with session_scope(self.sessions) as s:
+            attempt, agent = self._attempt(s, payment_id)
+            if attempt.status != "authorising":
+                return
+            attempt.provider_ref = ref
+            if problem is None:
+                attempt.status = "authorised"
+                self._transfer(
+                    s,
+                    "authorise hold",
+                    attempt,
+                    wallet(agent.owner_id, attempt.currency),
+                    holds(agent.id, attempt.currency),
+                    amount,
+                )
+            else:
+                attempt.status = "failed"
+                attempt.trace = [*attempt.trace, problem]
+            self._audit(s, actor, attempt)
+            self._store_response(s, attempt)
+
+    def _transfer(
+        self, s: Session, what: str, attempt: PaymentAttempt, debit: str, credit: str, amount: Money
+    ) -> None:
+        """Post one two-leg entry between liability accounts for this payment."""
         ledger = SqlLedger(s)
-        ledger.ensure_account(wallet(agent.owner_id), AccountType.LIABILITY, amount.currency)
-        ledger.ensure_account(holds(agent.id), AccountType.LIABILITY, amount.currency)
+        for code in (debit, credit):
+            ledger.ensure_account(code, AccountType.LIABILITY, amount.currency)
         ledger.post(
             two_leg(
                 new_id("je"),
                 self.now(),
-                "authorise hold",
+                what,
                 attempt.id,
-                debit=wallet(agent.owner_id),
-                credit=holds(agent.id),
+                debit=debit,
+                credit=credit,
                 amount=amount,
             )
         )
+
+    def _audit(self, s: Session, actor: str, attempt: PaymentAttempt, **extra: Any) -> None:
+        self.audit_factory(s).record(
+            actor=actor,
+            action=f"payment.{attempt.status}",
+            payload={"payment_id": attempt.id, **extra},
+        )
+
+    @staticmethod
+    def _attempt(s: Session, payment_id: str) -> tuple[PaymentAttempt, Agent]:
+        attempt = s.get(PaymentAttempt, payment_id)
+        agent = s.get(Agent, attempt.agent_id) if attempt else None
+        if attempt is None or agent is None:
+            raise NotFoundError(payment_id)
+        return attempt, agent
+
+    def _out(self, payment_id: str) -> dict[str, Any]:
+        return attempt_to_out(self._snapshot(payment_id)).model_dump(mode="json")
 
     # ------------------------------------------------------------ owner actions
     def _owned_attempt(
         self, s: Session, owner_id: str, payment_id: str
     ) -> tuple[PaymentAttempt, Agent]:
-        attempt = s.get(PaymentAttempt, payment_id)
-        agent = s.get(Agent, attempt.agent_id) if attempt else None
-        if attempt is None or agent is None or agent.owner_id != owner_id:
+        attempt, agent = self._attempt(s, payment_id)
+        if agent.owner_id != owner_id:
             raise NotFoundError(payment_id)
         return attempt, agent
 
@@ -248,20 +365,23 @@ class PaymentService:
             attempt, agent = self._owned_attempt(s, owner_id, payment_id)
             if attempt.status != "pending_approval":
                 raise InvalidStateError(attempt.status)
+            now = self.now()
             result = self._evaluate(
                 s,
                 agent,
                 merchants.lookup(attempt.merchant_id),
                 Money(attempt.amount_minor, attempt.currency),
-                self.now(),
+                now,
                 attempt.description,
-                exclude_payment=attempt.id,
             )
             only_threshold = result.decision is policy.Decision.REQUIRE_APPROVAL and set(
                 result.reasons
             ) <= {policy.Reason.ABOVE_APPROVAL_THRESHOLD}
             if result.decision is policy.Decision.APPROVE or only_threshold:
-                self._place_hold(s, agent, attempt, provider_key=f"{attempt.id}:approved-hold")
+                self._start(attempt, "authorising")
+                # The re-check may have used a newer mandate; the spend counts against that.
+                attempt.mandate_id = result.mandate_id
+                attempt.counted_at = now
             else:
                 attempt.status = "denied"
                 attempt.reasons = [r.value for r in result.reasons]
@@ -274,7 +394,8 @@ class PaymentService:
                 action="payment.approved",
                 payload={"payment_id": attempt.id, "result_status": attempt.status},
             )
-            return attempt_to_out(attempt).model_dump(mode="json")
+        self._finish_hold(payment_id, actor=f"owner:{owner_id}")
+        return self._out(payment_id)
 
     def reject(self, owner_id: str, payment_id: str) -> dict[str, Any]:
         with session_scope(self.sessions) as s:
@@ -292,118 +413,189 @@ class PaymentService:
 
     def capture(self, agent_id: str, payment_id: str, amount_minor: int | None) -> dict[str, Any]:
         with session_scope(self.sessions) as s:
-            attempt = s.get(PaymentAttempt, payment_id)
-            if attempt is None or attempt.agent_id != agent_id:
+            attempt, _ = self._attempt(s, payment_id)
+            if attempt.agent_id != agent_id:
                 raise NotFoundError(payment_id)
-            agent = s.get(Agent, agent_id)
-            assert agent is not None
-            if attempt.status != "authorised" or attempt.provider_ref is None:
+            if attempt.status != "authorised":
                 raise InvalidStateError(attempt.status)
             held = Money(attempt.amount_minor, attempt.currency)
             to_capture = held if amount_minor is None else Money(amount_minor, attempt.currency)
             if to_capture > held:
                 raise InvalidStateError("capture exceeds hold")
+            self._start(attempt, "capturing")
+            attempt.captured_minor = to_capture.amount  # recovery must ask for the same amount
+        self._finish_capture(payment_id, actor=_scope(agent_id))
+        return self._out(payment_id)
+
+    def _finish_capture(self, payment_id: str, *, actor: str) -> None:
+        """capturing -> captured, or back to authorised if the provider refuses."""
+        a = self._snapshot(payment_id)
+        if a.status != "capturing" or a.provider_ref is None or a.captured_minor is None:
+            return
+        held, wanted = Money(a.amount_minor, a.currency), Money(a.captured_minor, a.currency)
+        try:
             hold = self.provider.capture(
-                attempt.provider_ref, amount=to_capture, idempotency_key=f"{attempt.id}:capture"
+                a.provider_ref,
+                amount=wanted,
+                idempotency_key=f"{a.id}:capture:{wanted.amount}",
             )
-            captured = hold.captured or to_capture
-            ledger = SqlLedger(s)
-            ledger.ensure_account(
-                payable(attempt.merchant_id), AccountType.LIABILITY, held.currency
-            )
-            now = self.now()
-            ledger.post(
-                two_leg(
-                    new_id("je"),
-                    now,
-                    "capture",
-                    attempt.id,
-                    debit=holds(agent.id),
-                    credit=payable(attempt.merchant_id),
-                    amount=captured,
-                )
-            )
+            if hold.status != "succeeded":
+                raise ProviderError(f"capture ended in status {hold.status}")
+        except ProviderOutcomeUnknownError:
+            raise
+        except ProviderError:
+            self._back_to_authorised(payment_id, "capturing")
+            raise
+        captured = hold.captured or wanted
+        with session_scope(self.sessions) as s:
+            attempt, agent = self._attempt(s, payment_id)
+            if attempt.status != "capturing":
+                return
+            shop = payable(attempt.merchant_id, attempt.currency)
+            self._transfer(s, "capture", attempt, holds(agent.id, attempt.currency), shop, captured)
             remainder = held - captured
             if remainder.is_positive:
-                ledger.post(
-                    two_leg(
-                        new_id("je"),
-                        now,
-                        "release uncaptured remainder",
-                        attempt.id,
-                        debit=holds(agent.id),
-                        credit=wallet(agent.owner_id),
-                        amount=remainder,
-                    )
+                self._transfer(
+                    s,
+                    "release uncaptured remainder",
+                    attempt,
+                    holds(agent.id, attempt.currency),
+                    wallet(agent.owner_id, attempt.currency),
+                    remainder,
                 )
             attempt.status = "captured"
             attempt.captured_minor = captured.amount
-            self.audit_factory(s).record(
-                actor=f"agent:{agent.id}",
-                action="payment.captured",
-                payload={"payment_id": attempt.id, "captured_minor": captured.amount},
-            )
-            return attempt_to_out(attempt).model_dump(mode="json")
+            self._audit(s, actor, attempt, captured_minor=captured.amount)
 
     def void(self, owner_id: str, payment_id: str, *, actor: str | None = None) -> dict[str, Any]:
         with session_scope(self.sessions) as s:
-            attempt, agent = self._owned_attempt(s, owner_id, payment_id)
-            self._void_in_session(
-                s, attempt, agent, actor or f"owner:{owner_id}", call_provider=True
-            )
-            return attempt_to_out(attempt).model_dump(mode="json")
+            attempt, _ = self._owned_attempt(s, owner_id, payment_id)
+            if attempt.status != "authorised":
+                raise InvalidStateError(attempt.status)
+            self._start(attempt, "voiding")
+        self._finish_void(payment_id, actor=actor or f"owner:{owner_id}")
+        return self._out(payment_id)
 
-    def _void_in_session(
-        self, s: Session, attempt: PaymentAttempt, agent: Agent, actor: str, *, call_provider: bool
-    ) -> None:
-        if attempt.status != "authorised" or attempt.provider_ref is None:
-            raise InvalidStateError(attempt.status)
-        if call_provider:
-            self.provider.cancel(attempt.provider_ref, idempotency_key=f"{attempt.id}:cancel")
-        SqlLedger(s).post(
-            two_leg(
-                new_id("je"),
-                self.now(),
-                "void hold",
-                attempt.id,
-                debit=holds(agent.id),
-                credit=wallet(agent.owner_id),
-                amount=Money(attempt.amount_minor, attempt.currency),
-            )
+    def _finish_void(self, payment_id: str, *, actor: str) -> None:
+        """voiding -> voided, or back to authorised if the provider refuses."""
+        a = self._snapshot(payment_id)
+        if a.status != "voiding" or a.provider_ref is None:
+            return
+        try:
+            self.provider.cancel(a.provider_ref, idempotency_key=f"{a.id}:cancel")
+        except ProviderOutcomeUnknownError:
+            raise
+        except ProviderError:
+            self._back_to_authorised(payment_id, "voiding")
+            raise
+        with session_scope(self.sessions) as s:
+            attempt, agent = self._attempt(s, payment_id)
+            if attempt.status == "voiding":
+                self._release(s, attempt, agent, actor)
+
+    def _back_to_authorised(self, payment_id: str, expected: str) -> None:
+        with session_scope(self.sessions) as s:
+            attempt, _ = self._attempt(s, payment_id)
+            if attempt.status == expected:
+                attempt.status = "authorised"
+                attempt.captured_minor = None
+
+    def _release(self, s: Session, attempt: PaymentAttempt, agent: Agent, actor: str) -> None:
+        amount = Money(attempt.amount_minor, attempt.currency)
+        self._transfer(
+            s,
+            "void hold",
+            attempt,
+            holds(agent.id, attempt.currency),
+            wallet(agent.owner_id, attempt.currency),
+            amount,
         )
         attempt.status = "voided"
-        self.audit_factory(s).record(
-            actor=actor, action="payment.voided", payload={"payment_id": attempt.id}
-        )
+        attempt.captured_minor = None
+        self._audit(s, actor, attempt)
+
+    # ------------------------------------------------------------ recovery
+    def recover_in_flight(self, *, older_than: timedelta = idem.LEASE) -> list[tuple[str, str]]:
+        """Finish payments whose process died mid-way. Returns (payment id, new status).
+
+        Runs when the server starts and from ``agentspend recover``. Safe next to live
+        traffic: finishing twice is a no-op, and repeating a provider call with the same
+        key returns the first result. That guarantee lasts as long as the provider
+        remembers keys (24 hours at Stripe), so anything older is reported, not touched.
+        """
+        now = self.now()
+        with session_scope(self.sessions, read_only=True) as s:
+            stuck = [
+                (a.id, a.status, a.in_flight_since)
+                for a in s.scalars(
+                    select(PaymentAttempt).where(PaymentAttempt.status.in_(IN_FLIGHT_STATUSES))
+                )
+            ]
+        finish = {
+            "authorising": self._finish_hold,
+            "capturing": self._finish_capture,
+            "voiding": self._finish_void,
+        }
+        out: list[tuple[str, str]] = []
+        for payment_id, status, since in stuck:
+            age = now - (since or now)
+            if age < older_than:
+                continue
+            if age >= idem.RETENTION:
+                out.append((payment_id, f"{status}: too old, check the provider by hand"))
+                continue
+            try:
+                finish[status](payment_id, actor="system:recovery")
+            except ProviderError as exc:
+                log.warning("could not recover %s: %s", payment_id, exc)
+            out.append((payment_id, self._snapshot(payment_id).status))
+        return out
 
     # ------------------------------------------------------------ webhooks
-    def on_provider_canceled(self, provider_ref: str) -> bool:
-        """Stripe cancelled a hold (e.g. authorisation expired after ~7 days)."""
+    def on_provider_event(self, event: dict[str, Any]) -> tuple[bool, bool]:
+        """Record a verified webhook event and act on it. Returns (duplicate, acted).
+
+        The dedupe row and its effect share one transaction. Committing the row first would
+        lose the event if we crashed before acting: the retry would look like a duplicate.
+        """
+        event_id, event_type = str(event.get("id")), str(event.get("type"))
+        obj = event.get("data", {}).get("object", {})
         with session_scope(self.sessions) as s:
-            attempt = s.scalar(
-                select(PaymentAttempt).where(PaymentAttempt.provider_ref == provider_ref)
-            )
-            if attempt is None or attempt.status != "authorised":
-                return False
-            agent = s.get(Agent, attempt.agent_id)
-            assert agent is not None
-            self._void_in_session(s, attempt, agent, "stripe", call_provider=False)
-            return True
+            if s.get(WebhookEventRow, event_id) is not None:
+                return True, False
+            s.add(WebhookEventRow(event_id=event_id, type=event_type, payload=event))
+            if event_type != "payment_intent.canceled" or not isinstance(obj, dict):
+                return False, False
+            return False, self._provider_canceled(s, str(obj.get("id")))
+
+    def _provider_canceled(self, s: Session, provider_ref: str) -> bool:
+        """The provider released a hold, e.g. the authorisation expired after about 7 days."""
+        attempt = s.scalar(
+            select(PaymentAttempt).where(PaymentAttempt.provider_ref == provider_ref)
+        )
+        # Also while we are mid-capture or mid-void: a cancelled hold is a fact, not a request.
+        if attempt is None or attempt.status not in ("authorised", "capturing", "voiding"):
+            return False
+        _, agent = self._attempt(s, attempt.id)
+        self._release(s, attempt, agent, "stripe")
+        return True
 
     # ------------------------------------------------------------ funding
     def top_up(self, owner_id: str, amount: Money) -> None:
         with session_scope(self.sessions) as s:
             ledger = SqlLedger(s)
-            ledger.ensure_account(CLEARING, AccountType.ASSET, amount.currency)
-            ledger.ensure_account(wallet(owner_id), AccountType.LIABILITY, amount.currency)
+            ledger.ensure_account(clearing(amount.currency), AccountType.ASSET, amount.currency)
+            ledger.ensure_account(
+                wallet(owner_id, amount.currency), AccountType.LIABILITY, amount.currency
+            )
             ledger.post(
                 two_leg(
                     new_id("je"),
                     self.now(),
                     "owner top-up",
                     None,
-                    debit=CLEARING,
-                    credit=wallet(owner_id),
+                    debit=clearing(amount.currency),
+                    credit=wallet(owner_id, amount.currency),
                     amount=amount,
                 )
             )

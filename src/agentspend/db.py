@@ -6,6 +6,11 @@ Money columns are always two columns: ``amount_minor`` (INTEGER) and ``currency`
 Append-only tables (journal_entries, postings, audit_events) get SQLite triggers that
 abort UPDATE and DELETE. That is a database-level backstop for the ledger and audit
 invariants; the core code must still never try to mutate history.
+
+Transactions: ``session_scope`` starts with BEGIN IMMEDIATE, which takes SQLite's single
+write lock BEFORE the first read. Without it, Python's sqlite3 driver runs SELECTs outside
+any transaction and only locks at the first INSERT, so two requests can both read "£40
+spent" and both approve £10 against a £50 cap. See docs/DECISIONS.md, D11.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from sqlalchemy import (
     event,
     text,
 )
-from sqlalchemy.engine import Dialect, Engine
+from sqlalchemy.engine import Connection, Dialect, Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -92,6 +97,11 @@ class MandateRow(Base):
 
 class PaymentAttempt(Base):
     __tablename__ = "payment_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id", "idempotency_key", "claim_created_at", name="uq_attempt_claim"
+        ),
+    )
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
     mandate_id: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -101,7 +111,8 @@ class PaymentAttempt(Base):
     captured_minor: Mapped[int | None] = mapped_column(Integer, nullable=True)
     currency: Mapped[str] = mapped_column(String(3))
     description: Mapped[str] = mapped_column(Text, default="")
-    # pending_approval | authorised | denied | captured | voided | failed
+    # Settled: pending_approval | authorised | denied | captured | voided | failed
+    # In flight (committed BEFORE the provider call): authorising | capturing | voiding
     status: Mapped[str] = mapped_column(String(30), index=True)
     decision: Mapped[str] = mapped_column(String(30))
     reasons: Mapped[list[str]] = mapped_column(JSON, default=list)
@@ -109,6 +120,14 @@ class PaymentAttempt(Base):
     provider_ref: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, onupdate=utcnow)
+    # When the amount started to count towards rolling limits. Later than created_at if a
+    # human approved it later.
+    counted_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # When it last entered an in-flight status; recovery uses the age of this.
+    in_flight_since: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # Which idempotency claim produced this row. Unique, so one claim cannot buy twice.
+    idempotency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    claim_created_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
 
 class JournalEntryRow(Base):
@@ -182,17 +201,21 @@ class SettingRow(Base):
 APPEND_ONLY_TABLES = ("journal_entries", "postings", "audit_events")
 
 
-def _install_append_only_triggers(engine: Engine) -> None:
-    with engine.begin() as conn:
-        for table in APPEND_ONLY_TABLES:
-            for op in ("UPDATE", "DELETE"):
-                conn.execute(
-                    text(
-                        f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_{op.lower()} "
-                        f"BEFORE {op} ON {table} "
-                        f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END;"
-                    )
+# Execution option read by the "begin" hook in make_engine.
+BEGIN_OPTION = "sqlite_begin"
+WRITE_LOCK_WAIT_SECONDS = 30
+
+
+def _install_append_only_triggers(conn: Connection) -> None:
+    for table in APPEND_ONLY_TABLES:
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(
+                text(
+                    f"CREATE TRIGGER IF NOT EXISTS trg_{table}_no_{op.lower()} "
+                    f"BEFORE {op} ON {table} "
+                    f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END;"
                 )
+            )
 
 
 def make_engine(database_url: str) -> Engine:
@@ -200,29 +223,47 @@ def make_engine(database_url: str) -> Engine:
         Path(database_url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, Any] = {}
     if database_url.startswith("sqlite"):
-        kwargs["connect_args"] = {"check_same_thread": False}
+        kwargs["connect_args"] = {
+            "check_same_thread": False,
+            "timeout": WRITE_LOCK_WAIT_SECONDS,
+        }
         if ":memory:" in database_url:
             from sqlalchemy.pool import StaticPool
 
             kwargs["poolclass"] = StaticPool
+        else:
+            # A request must never wait for a pooled connection while another waits for a
+            # worker thread. The web server's thread pool already bounds the number in use.
+            kwargs["max_overflow"] = -1
     engine = create_engine(database_url, **kwargs)
 
     if database_url.startswith("sqlite"):
 
         @event.listens_for(engine, "connect")
         def _sqlite_pragmas(dbapi_conn: Any, _record: Any) -> None:
+            dbapi_conn.isolation_level = None  # we send BEGIN ourselves, below
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
             cur.execute("PRAGMA journal_mode=WAL")
             cur.close()
 
+        @event.listens_for(engine, "begin")
+        def _sqlite_begin(conn: Connection) -> None:
+            mode = conn.get_execution_options().get(BEGIN_OPTION, "DEFERRED")
+            conn.exec_driver_sql(f"BEGIN {mode}")
+
     return engine
 
 
 def init_db(engine: Engine) -> None:
-    Base.metadata.create_all(engine)
-    if engine.dialect.name == "sqlite":
-        _install_append_only_triggers(engine)
+    # One write transaction, so two processes starting together do not both create tables.
+    with (
+        engine.connect().execution_options(**{BEGIN_OPTION: "IMMEDIATE"}) as conn,
+        conn.begin(),
+    ):
+        Base.metadata.create_all(conn)
+        if engine.dialect.name == "sqlite":
+            _install_append_only_triggers(conn)
 
 
 def make_session_factory(engine: Engine) -> sessionmaker[Session]:
@@ -230,9 +271,17 @@ def make_session_factory(engine: Engine) -> sessionmaker[Session]:
 
 
 @contextmanager
-def session_scope(factory: sessionmaker[Session]) -> Iterator[Session]:
+def session_scope(factory: sessionmaker[Session], *, read_only: bool = False) -> Iterator[Session]:
+    """One transaction: commit on success, roll back on error.
+
+    The default takes the write lock up front, so everything read inside stays true until
+    commit. Read the clock inside the block too, not before it. ``read_only`` never blocks
+    and never waits: it sees a consistent snapshot, and must not write.
+    """
     session = factory()
     try:
+        if not read_only:
+            session.connection(execution_options={BEGIN_OPTION: "IMMEDIATE"})
         yield session
         session.commit()
     except Exception:
