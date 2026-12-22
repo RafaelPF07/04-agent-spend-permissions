@@ -1,4 +1,6 @@
-"""Mandate (policy) engine. CORE: Rafael implements the functions marked NotImplementedError.
+"""Mandate (policy) engine. CORE.
+
+Written by Claude at Rafael's request (docs/DECISIONS.md, D7).
 
 A mandate is the owner's written permission for one agent to spend. Example in words:
 "Agent shopper-1 may spend up to £50 per rolling 7 days, groceries only, at Tesco or
@@ -25,8 +27,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from enum import StrEnum
+from zoneinfo import ZoneInfo
 
-from agentspend.money import Money
+from agentspend.money import Money, sum_money
 
 
 class Decision(StrEnum):
@@ -127,6 +130,11 @@ class PolicyResult:
     trace: tuple[str, ...] = field(default_factory=tuple)
 
 
+def _require_aware(at: datetime, name: str) -> None:
+    if at.tzinfo is None:
+        raise ValueError(f"{name} is a naive datetime; use timezone-aware UTC")
+
+
 def spent_in_window(
     history: Sequence[PriorSpend],
     *,
@@ -137,34 +145,99 @@ def spent_in_window(
 ) -> Money:
     """Sum spend for ``mandate_id`` with ``window_end - window < at <= window_end``.
 
-    Rafael: decide and document the boundary rule (is a spend exactly ``window`` ago
-    inside or outside?). The tests assume the half-open interval above. All datetimes
-    are timezone-aware UTC; raise ValueError on naive datetimes.
+    Half-open: a spend exactly ``window`` ago has dropped out, one made this instant
+    counts. Consecutive windows therefore never count the same spend twice (D9).
     """
-    raise NotImplementedError(
-        "Rafael: filter history by mandate_id and the half-open window, sum with Money "
-        "(never ints of mixed currency). Reject naive datetimes."
-    )
+    _require_aware(window_end, "window_end")
+    window_start = window_end - window
+    amounts: list[Money] = []
+    for h in history:
+        _require_aware(h.at, "history entry")
+        if h.mandate_id == mandate_id and window_start < h.at <= window_end:
+            amounts.append(h.amount)
+    return sum_money(amounts, currency)
 
 
 def within_active_hours(hours: ActiveHours, at: datetime) -> bool:
-    """True if ``at`` (aware UTC) falls inside the local window. Handle wrap past midnight."""
-    raise NotImplementedError(
-        "Rafael: convert with zoneinfo.ZoneInfo(hours.tz), check weekday, then compare "
-        "times. Remember start > end means the window wraps midnight. Think about DST."
-    )
+    """True if ``at`` (aware UTC) falls inside the local window ``start <= t < end``.
+
+    Converting the UTC instant to local wall-clock time is what makes DST work: 08:00
+    in London is 07:00 UTC in summer and 08:00 UTC in winter. The conversion from UTC is
+    never ambiguous, even in the hour that happens twice when the clocks go back.
+
+    When the window wraps midnight, the early-morning part belongs to the day the window
+    OPENED: Friday 22:00-02:00 covers Saturday 01:00, and not Friday 01:00.
+    ``start == end`` is an empty window, not a full day (deny by default).
+    """
+    _require_aware(at, "at")
+    local = at.astimezone(ZoneInfo(hours.tz))
+    t = local.time()
+    today = local.weekday()
+    if hours.start <= hours.end:
+        return today in hours.weekdays and hours.start <= t < hours.end
+    if t >= hours.start:
+        return today in hours.weekdays
+    return t < hours.end and (today - 1) % 7 in hours.weekdays
+
+
+def _in_force(m: Mandate, at: datetime) -> bool:
+    return not m.revoked and m.valid_from <= at < m.valid_until
+
+
+def find_overlap(existing: Sequence[Mandate], new: Mandate) -> Mandate | None:
+    """The mandate that ``new`` would clash with, or None.
+
+    Rule (D6): an agent has at most one unrevoked mandate per currency at any instant.
+    Checked when a mandate is created, so choosing between two never comes up later.
+    Back-to-back periods [a, b) and [b, c) do not overlap.
+    """
+    for m in existing:
+        if (
+            not m.revoked
+            and m.agent_id == new.agent_id
+            and m.currency == new.currency
+            and m.valid_from < new.valid_until
+            and new.valid_from < m.valid_until
+        ):
+            return m
+    return None
 
 
 def select_mandate(mandates: Sequence[Mandate], request: SpendRequest) -> Mandate | None:
     """Pick the mandate that governs this request, or None.
 
-    Rafael: decide the rule when an agent has several mandates (for example: only one
-    active mandate per agent per currency, enforced at creation time, so selection is
-    unambiguous). Write the rule down in docs/DECISIONS.md.
+    Filter by agent and currency. ``find_overlap`` guarantees at most one is in force; if
+    none is, return the most recent one anyway so ``evaluate`` can say WHY it is unusable
+    (revoked, expired, not yet valid) instead of a bare "no mandate". The sort key ends
+    with the id, so the answer never depends on the order the database returned rows.
     """
-    raise NotImplementedError(
-        "Rafael: filter by agent_id and currency; decide how to handle overlaps."
-    )
+    candidates = [
+        m
+        for m in mandates
+        if m.agent_id == request.agent_id and m.currency == request.amount.currency
+    ]
+    if not candidates:
+        return None
+    now = request.requested_at
+    return max(candidates, key=lambda m: (_in_force(m, now), not m.revoked, m.valid_from, m.id))
+
+
+@dataclass(slots=True)
+class _Trace:
+    """Collects one line per rule and builds the final result."""
+
+    mandate_id: str | None = None
+    lines: list[str] = field(default_factory=list)
+
+    def ok(self, rule: str, detail: str) -> None:
+        self.lines.append(f"PASS {rule}: {detail}")
+
+    def skip(self, rule: str, detail: str) -> None:
+        self.lines.append(f"SKIP {rule}: {detail}")
+
+    def deny(self, reason: Reason, detail: str) -> PolicyResult:
+        self.lines.append(f"FAIL {reason.value}: {detail}")
+        return PolicyResult(Decision.DENY, self.mandate_id, (reason,), tuple(self.lines))
 
 
 def evaluate(
@@ -176,12 +249,96 @@ def evaluate(
 ) -> PolicyResult:
     """Decide APPROVE, DENY or REQUIRE_APPROVAL for one spend request.
 
-    Follows the evaluation order in the module docstring. Collects a ``trace`` line per
-    rule. On the first hard failure, stop and return DENY with that reason (fail fast
-    keeps the explanation short); decide whether to keep checking for extra reasons.
+    Follows the evaluation order in the module docstring and stops at the first hard
+    failure, so there is exactly one reason and it is always the same one for the same
+    input. APPROVE is reachable only by falling through every rule.
     """
-    raise NotImplementedError(
-        "Rafael: implement deny-by-default evaluation in the documented order. "
-        "Use spent_in_window for each RollingLimit (include the new amount), "
-        "within_active_hours for the time rule, select_mandate to choose the mandate."
-    )
+    now = request.requested_at
+    _require_aware(now, "requested_at")
+    amount = request.amount
+    t = _Trace()
+
+    if kill_switch_on:
+        return t.deny(Reason.KILL_SWITCH, "global switch on or agent frozen")
+    t.ok("kill_switch", "off")
+
+    if not amount.is_positive:
+        return t.deny(Reason.NON_POSITIVE_AMOUNT, f"amount {amount}")
+    t.ok("amount", f"{amount}")
+
+    m = select_mandate(mandates, request)
+    if m is None:
+        others = sorted({x.currency for x in mandates if x.agent_id == request.agent_id})
+        if others:
+            return t.deny(
+                Reason.CURRENCY_MISMATCH,
+                f"request is in {amount.currency}, mandates are in {', '.join(others)}",
+            )
+        return t.deny(Reason.NO_MANDATE, "agent has no mandate")
+    t.mandate_id = m.id
+
+    if m.revoked:
+        return t.deny(Reason.MANDATE_REVOKED, m.id)
+    if now < m.valid_from:
+        return t.deny(Reason.MANDATE_NOT_YET_VALID, f"starts {m.valid_from.isoformat()}")
+    if now >= m.valid_until:
+        return t.deny(Reason.MANDATE_EXPIRED, f"ended {m.valid_until.isoformat()}")
+    t.ok("mandate", f"{m.id} valid until {m.valid_until.isoformat()}")
+
+    if request.merchant_id in m.blocked_merchants:
+        return t.deny(Reason.MERCHANT_BLOCKED, request.merchant_id)
+    t.ok("merchant_blocklist", f"{request.merchant_id} not blocked")
+
+    if request.merchant_category not in m.allowed_categories:
+        return t.deny(
+            Reason.CATEGORY_NOT_ALLOWED,
+            f"{request.merchant_category} not in {sorted(m.allowed_categories)}",
+        )
+    t.ok("category", request.merchant_category)
+
+    if m.allowed_merchants is None:
+        t.skip("merchant_allowlist", "any merchant in the allowed categories")
+    elif request.merchant_id not in m.allowed_merchants:
+        return t.deny(
+            Reason.MERCHANT_NOT_ALLOWED,
+            f"{request.merchant_id} not in {sorted(m.allowed_merchants)}",
+        )
+    else:
+        t.ok("merchant_allowlist", request.merchant_id)
+
+    if m.active_hours is None:
+        t.skip("active_hours", "no time window set")
+    else:
+        h = m.active_hours
+        window = f"{h.start:%H:%M}-{h.end:%H:%M} {h.tz}"
+        if not within_active_hours(h, now):
+            return t.deny(Reason.OUTSIDE_ACTIVE_HOURS, window)
+        t.ok("active_hours", window)
+
+    if m.per_transaction_max is None:
+        t.skip("per_transaction_max", "no per-transaction cap")
+    elif amount > m.per_transaction_max:
+        return t.deny(Reason.OVER_PER_TRANSACTION_LIMIT, f"{amount} > {m.per_transaction_max}")
+    else:
+        t.ok("per_transaction_max", f"{amount} <= {m.per_transaction_max}")
+
+    for limit in m.rolling_limits:
+        spent = spent_in_window(
+            history,
+            mandate_id=m.id,
+            window_end=now,
+            window=limit.window,
+            currency=amount.currency,
+        )
+        detail = f"spent {spent} + {amount} vs cap {limit.cap} per {limit.window}"
+        if spent + amount > limit.cap:
+            return t.deny(Reason.OVER_ROLLING_LIMIT, detail)
+        t.ok("rolling_limit", detail)
+
+    if m.approval_threshold is not None and amount > m.approval_threshold:
+        t.lines.append(f"ASK approval_threshold: {amount} > {m.approval_threshold}")
+        return PolicyResult(
+            Decision.REQUIRE_APPROVAL, m.id, (Reason.ABOVE_APPROVAL_THRESHOLD,), tuple(t.lines)
+        )
+    t.ok("approval_threshold", "no human approval needed")
+    return PolicyResult(Decision.APPROVE, m.id, (), tuple(t.lines))

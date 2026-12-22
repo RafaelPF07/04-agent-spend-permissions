@@ -1,4 +1,4 @@
-"""End-to-end flow through the HTTP API. Needs ALL four core modules. xfail until then."""
+"""End-to-end flow through the HTTP API. Needs all four core modules."""
 
 import uuid
 
@@ -8,7 +8,7 @@ from agentspend.demo.agent import SCENARIO, run
 from tests.conftest import demo_mandate_json
 from tests.plumbing.test_webhooks import sign
 
-pytestmark = [pytest.mark.core, pytest.mark.xfail(reason="core: not implemented yet", strict=False)]
+pytestmark = pytest.mark.core
 
 
 def _setup(c):

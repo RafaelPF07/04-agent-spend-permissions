@@ -1,4 +1,4 @@
-"""Tests for core/policy.py. xfail until Rafael implements it; then remove the xfail mark."""
+"""Tests for core/policy.py."""
 
 from datetime import UTC, datetime, time, timedelta
 
@@ -15,12 +15,14 @@ from agentspend.core.policy import (
     RollingLimit,
     SpendRequest,
     evaluate,
+    find_overlap,
+    select_mandate,
     spent_in_window,
     within_active_hours,
 )
 from agentspend.money import Money
 
-pytestmark = [pytest.mark.core, pytest.mark.xfail(reason="core: not implemented yet", strict=False)]
+pytestmark = pytest.mark.core
 
 NOW = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)  # a Wednesday, 13:00 in London (BST)
 GBP = lambda n: Money(n, "GBP")
@@ -200,3 +202,117 @@ def test_never_approves_past_rolling_cap(past, amount):
         assert r.decision is Decision.DENY
     else:
         assert r.decision is Decision.APPROVE
+
+
+# ------------------------------------------------------------------ added with the implementation
+def utc(*a):
+    return datetime(*a, tzinfo=UTC)
+
+
+def test_active_hours_follow_the_clock_change():
+    """London clocks go back on Sunday 25 October 2026 at 01:00 UTC (02:00 BST -> 01:00 GMT).
+
+    07:30 UTC is 08:30 local on Saturday (BST) but 07:30 local on Monday (GMT). A fixed
+    UTC offset gets one of the two days wrong.
+    """
+    shop = ActiveHours(time(8), time(22))
+    assert within_active_hours(shop, utc(2026, 10, 24, 7, 30))
+    assert not within_active_hours(shop, utc(2026, 10, 26, 7, 30))
+    # and the other end of the day: 21:30 UTC is 22:30 BST, then 21:30 GMT
+    assert not within_active_hours(shop, utc(2026, 10, 24, 21, 30))
+    assert within_active_hours(shop, utc(2026, 10, 26, 21, 30))
+
+
+def test_active_hours_in_the_repeated_and_the_missing_hour():
+    one_to_two = ActiveHours(time(1), time(2))
+    # Autumn: 01:30 local happens twice, an hour apart in UTC. Both are inside.
+    assert within_active_hours(one_to_two, utc(2026, 10, 25, 0, 30))  # 01:30 BST
+    assert within_active_hours(one_to_two, utc(2026, 10, 25, 1, 30))  # 01:30 GMT
+    assert not within_active_hours(one_to_two, utc(2026, 10, 25, 2, 0))
+    # Spring: 29 March 2026 jumps 01:00 GMT -> 02:00 BST, so 01:xx never happens.
+    minutes = [utc(2026, 3, 29, 0, 0) + timedelta(minutes=m) for m in range(180)]
+    assert not any(within_active_hours(one_to_two, m) for m in minutes)
+
+
+def test_active_hours_boundaries_and_empty_window():
+    shop = ActiveHours(time(8), time(22), tz="UTC")
+    assert within_active_hours(shop, utc(2026, 1, 5, 8, 0))
+    assert not within_active_hours(shop, utc(2026, 1, 5, 22, 0))
+    assert not within_active_hours(ActiveHours(time(8), time(8), tz="UTC"), utc(2026, 1, 5, 8))
+
+
+def test_wrapped_window_belongs_to_the_day_it_opened():
+    friday_night = ActiveHours(time(22), time(2), tz="UTC", weekdays=frozenset({4}))
+    assert within_active_hours(friday_night, utc(2026, 1, 9, 23))  # Friday 23:00
+    assert within_active_hours(friday_night, utc(2026, 1, 10, 1))  # Saturday 01:00
+    assert not within_active_hours(friday_night, utc(2026, 1, 9, 1))  # Friday 01:00
+    assert not within_active_hours(friday_night, utc(2026, 1, 10, 23))  # Saturday 23:00
+
+
+def test_validity_is_half_open():
+    m = mandate(valid_from=NOW, valid_until=NOW + timedelta(hours=1))
+    assert evaluate([m], req(), [], kill_switch_on=False).decision is Decision.APPROVE
+    r = evaluate([m], req(at=NOW + timedelta(hours=1)), [], kill_switch_on=False)
+    assert r.reasons == (Reason.MANDATE_EXPIRED,)
+
+
+def test_select_prefers_the_mandate_in_force_in_any_order():
+    old = mandate(id="md_old", valid_from=NOW - timedelta(days=60), valid_until=NOW)
+    live = mandate(id="md_live")
+    revoked = mandate(id="md_revoked", revoked=True, valid_from=NOW - timedelta(hours=1))
+    future = mandate(id="md_future", valid_from=NOW + timedelta(days=1))
+    for ms in ([old, live, revoked, future], [future, revoked, live, old]):
+        assert select_mandate(ms, req()) is live
+        without = [m for m in ms if m is not live]
+        assert select_mandate(without, req()) is future
+
+
+def test_find_overlap():
+    m = mandate()
+    assert find_overlap([m], mandate(id="new")) is m
+    assert find_overlap([], m) is None
+    assert find_overlap([mandate(revoked=True)], m) is None
+    assert find_overlap([mandate(agent_id="ag_2")], m) is None
+    assert find_overlap([mandate(currency="EUR")], m) is None
+    after = mandate(valid_from=m.valid_until, valid_until=m.valid_until + timedelta(days=1))
+    assert find_overlap([m], after) is None and find_overlap([after], m) is None
+
+
+def test_mandate_without_optional_rules():
+    m = mandate(
+        allowed_merchants=None,
+        per_transaction_max=None,
+        rolling_limits=(),
+        approval_threshold=None,
+        active_hours=ActiveHours(time(8), time(22)),
+    )
+    r = evaluate([m], req(9_999_999, merchant="anything"), [], kill_switch_on=False)
+    assert r.decision is Decision.APPROVE
+    assert any(line.startswith("SKIP merchant_allowlist") for line in r.trace)
+
+
+def test_currency_mismatch_has_its_own_reason():
+    r = evaluate([mandate()], req(cur="EUR"), [], kill_switch_on=False)
+    assert r.reasons == (Reason.CURRENCY_MISMATCH,)
+
+
+def test_trace_ends_at_the_rule_that_failed():
+    r = evaluate([mandate()], req(2500), [], kill_switch_on=False)
+    assert r.trace[-1].startswith("FAIL over_per_transaction_limit")
+    assert all(line.startswith(("PASS", "SKIP")) for line in r.trace[:-1])
+
+
+def test_every_rolling_limit_must_pass():
+    daily = RollingLimit(GBP(1000), timedelta(days=1))
+    weekly = RollingLimit(GBP(5000), timedelta(days=7))
+    history = [spend(500, 0)]
+    for limits in ((daily, weekly), (weekly, daily)):
+        r = evaluate([mandate(rolling_limits=limits)], req(501), history, kill_switch_on=False)
+        assert r.reasons == (Reason.OVER_ROLLING_LIMIT,)
+        r = evaluate([mandate(rolling_limits=limits)], req(500), history, kill_switch_on=False)
+        assert r.decision is Decision.APPROVE
+
+
+def test_naive_request_time_rejected():
+    with pytest.raises(ValueError):
+        evaluate([mandate()], req(at=datetime(2026, 10, 21, 12)), [], kill_switch_on=False)
