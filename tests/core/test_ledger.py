@@ -1,4 +1,4 @@
-"""Tests for core/ledger.py, including property tests. xfail until implemented."""
+"""Tests for core/ledger.py, including property tests."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -20,12 +20,14 @@ from agentspend.core.ledger import (
     Posting,
     UnbalancedEntryError,
     UnknownAccountError,
+    net_by_direction,
     reversal_of,
+    signed_amount,
     validate_entry,
 )
 from agentspend.money import Money
 
-pytestmark = [pytest.mark.core, pytest.mark.xfail(reason="core: not implemented yet", strict=False)]
+pytestmark = pytest.mark.core
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 GBP = lambda n: Money(n, "GBP")
@@ -221,3 +223,56 @@ def test_entry_plus_reversal_nets_every_account_to_zero(entry):
     led.post(entry)
     led.post(reversal_of(entry, new_id=entry.id + "-rev", at=T0, reason="prop"))
     assert all(b.is_zero for b in led.trial_balance().values())
+
+
+# ------------------------------------------------------------------ added with the implementation
+def test_net_by_direction_totals_each_side():
+    e = je("e", ("owner:o:wallet", D, GBP(850)), ("agent:a:holds", C, GBP(800)))
+    assert net_by_direction(e.postings, "GBP") == (GBP(850), GBP(800))
+    assert net_by_direction([], "GBP") == (GBP(0), GBP(0))
+
+
+@pytest.mark.parametrize(
+    ("account_type", "debit_sign"),
+    [
+        (AccountType.ASSET, 1),
+        (AccountType.EXPENSE, 1),
+        (AccountType.LIABILITY, -1),
+        (AccountType.EQUITY, -1),
+        (AccountType.INCOME, -1),
+    ],
+)
+def test_signed_amount_follows_the_normal_side(account_type, debit_sign):
+    assert signed_amount(account_type, Posting("x", D, GBP(5))) == GBP(5 * debit_sign)
+    assert signed_amount(account_type, Posting("x", C, GBP(5))) == GBP(-5 * debit_sign)
+
+
+def test_payment_lifecycle_postings_match_the_worked_example():
+    """Top-up 100.00, authorise 8.50, capture 8.00, release 0.50 (docs/STUDY_NOTES.md)."""
+    led = Ledger(ACCOUNTS)
+    clearing, wallet = "platform:stripe_clearing", "owner:o:wallet"
+    hold, tesco = "agent:a:holds", "merchant:tesco:payable"
+    led.post(je("1", (clearing, D, GBP(10_000)), (wallet, C, GBP(10_000))))
+    led.post(je("2", (wallet, D, GBP(850)), (hold, C, GBP(850))))
+    assert (led.balance(wallet), led.balance(hold)) == (GBP(9_150), GBP(850))
+    led.post(je("3", (hold, D, GBP(800)), (tesco, C, GBP(800))))
+    led.post(je("4", (hold, D, GBP(50)), (wallet, C, GBP(50))))
+    tb = led.trial_balance()
+    assert [tb[c].amount for c in (clearing, wallet, hold, tesco)] == [10_000, 9_200, 0, 800]
+
+
+def test_unknown_account_and_reopened_account_raise():
+    led = Ledger(ACCOUNTS)
+    with pytest.raises(UnknownAccountError):
+        led.balance("nope")
+    with pytest.raises(LedgerError):
+        led.open_account(ACCOUNTS[0])
+    led.open_account(Account("agent:b:holds", AccountType.LIABILITY, "GBP"))
+    assert led.balance("agent:b:holds") == GBP(0)
+
+
+def test_reversal_links_back_to_the_original():
+    e = je("orig", ("owner:o:wallet", D, GBP(5)), ("agent:a:holds", C, GBP(5)))
+    r = reversal_of(e, new_id="rev", at=T0, reason="typo")
+    assert r.reference == "orig" and "typo" in r.description
+    assert [p.direction for p in r.postings] == [C, D]

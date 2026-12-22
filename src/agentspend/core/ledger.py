@@ -1,4 +1,6 @@
-"""Double-entry ledger. CORE: Rafael implements the functions marked NotImplementedError.
+"""Double-entry ledger. CORE.
+
+Written by Claude at Rafael's request (docs/DECISIONS.md, D7).
 
 Invariants (the whole point of the module):
 1. Every journal entry has at least two postings.
@@ -19,12 +21,12 @@ Chart of accounts used by the payment flow (see CLAUDE.md, "Ledger postings"):
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from agentspend.money import Money
+from agentspend.money import Money, sum_money
 
 
 class AccountType(StrEnum):
@@ -102,10 +104,32 @@ def validate_entry(entry: JournalEntry) -> None:
     Check order (so tests get a predictable error): empty/too few postings,
     non-positive amounts, mixed currency, then balance.
     """
-    raise NotImplementedError(
-        "Rafael: >=2 postings, each amount > 0, one currency, debits == credits. "
-        "Use Money arithmetic, not raw ints, so currency bugs surface."
-    )
+    if len(entry.postings) < 2:
+        raise EmptyEntryError(f"entry {entry.id} has {len(entry.postings)} posting(s); needs 2+")
+    for p in entry.postings:
+        if not p.amount.is_positive:
+            raise NonPositivePostingError(f"entry {entry.id}: {p.account} has {p.amount.amount}")
+    currencies = {p.amount.currency for p in entry.postings}
+    if len(currencies) > 1:
+        raise MixedCurrencyError(f"entry {entry.id} mixes {sorted(currencies)}")
+    debits, credits = net_by_direction(entry.postings, currencies.pop())
+    if debits != credits:
+        raise UnbalancedEntryError(f"entry {entry.id}: debits {debits} != credits {credits}")
+
+
+def check_accounts(entry: JournalEntry, accounts: Mapping[str, Account]) -> None:
+    """Invariant 4: every posting names a known account and uses that account's currency.
+
+    Shared by the in-memory ledger and the SQL ledger, so there is one version of the rule.
+    """
+    for p in entry.postings:
+        account = accounts.get(p.account)
+        if account is None:
+            raise UnknownAccountError(p.account)
+        if account.currency != p.amount.currency:
+            raise MixedCurrencyError(
+                f"{p.account} holds {account.currency}, posting is in {p.amount.currency}"
+            )
 
 
 def signed_amount(account_type: AccountType, posting: Posting) -> Money:
@@ -113,7 +137,8 @@ def signed_amount(account_type: AccountType, posting: Posting) -> Money:
 
     Debit-normal accounts: debit is +, credit is -. Credit-normal: the reverse.
     """
-    raise NotImplementedError("Rafael: use DEBIT_NORMAL and posting.direction.")
+    grows_with = Direction.DEBIT if account_type in DEBIT_NORMAL else Direction.CREDIT
+    return posting.amount if posting.direction is grows_with else -posting.amount
 
 
 class Ledger:
@@ -125,6 +150,7 @@ class Ledger:
     def __init__(self, accounts: Iterable[Account]) -> None:
         self._accounts: dict[str, Account] = {a.code: a for a in accounts}
         self._entries: list[JournalEntry] = []
+        self._entry_ids: set[str] = set()
 
     @property
     def accounts(self) -> dict[str, Account]:
@@ -140,31 +166,50 @@ class Ledger:
         self._accounts[account.code] = account
 
     def post(self, entry: JournalEntry) -> None:
-        """Validate and append. Reject unknown accounts, wrong currency, duplicate ids."""
-        raise NotImplementedError(
-            "Rafael: validate_entry, check every account exists with the same currency, "
-            "reject a repeated entry.id (DuplicateEntryError), then append."
-        )
+        """Validate and append. Reject unknown accounts, wrong currency, duplicate ids.
+
+        Every check runs before the append, so a rejected entry leaves nothing behind.
+        """
+        validate_entry(entry)
+        check_accounts(entry, self._accounts)
+        if entry.id in self._entry_ids:
+            raise DuplicateEntryError(entry.id)
+        self._entries.append(entry)
+        self._entry_ids.add(entry.id)
 
     def balance(self, account_code: str, *, as_of: datetime | None = None) -> Money:
         """Derive the balance by folding postings (optionally only entries <= as_of)."""
-        raise NotImplementedError(
-            "Rafael: sum signed_amount over postings for this account. No stored totals."
-        )
+        account = self._accounts.get(account_code)
+        if account is None:
+            raise UnknownAccountError(account_code)
+        total = Money.zero(account.currency)
+        for entry in self._entries:
+            if as_of is not None and entry.occurred_at > as_of:
+                continue
+            for p in entry.postings:
+                if p.account == account_code:
+                    total = total + signed_amount(account.type, p)
+        return total
 
     def trial_balance(self) -> dict[str, Money]:
         """Balance of every account. Signed debit-minus-credit totals must sum to zero."""
-        raise NotImplementedError("Rafael: one balance per account.")
+        return {code: self.balance(code) for code in self._accounts}
 
 
 def reversal_of(entry: JournalEntry, *, new_id: str, at: datetime, reason: str) -> JournalEntry:
     """Build the entry that cancels ``entry``: same accounts and amounts, directions swapped."""
-    raise NotImplementedError(
-        "Rafael: flip each posting's direction. This is how corrections work in an "
-        "immutable ledger."
+    flipped = {Direction.DEBIT: Direction.CREDIT, Direction.CREDIT: Direction.DEBIT}
+    return JournalEntry(
+        id=new_id,
+        occurred_at=at,
+        description=f"reversal of {entry.id}: {reason}",
+        postings=tuple(Posting(p.account, flipped[p.direction], p.amount) for p in entry.postings),
+        reference=entry.id,
     )
 
 
 def net_by_direction(postings: Sequence[Posting], currency: str) -> tuple[Money, Money]:
     """Return (total debits, total credits). Helper for validate_entry and tests."""
-    raise NotImplementedError("Rafael: two sums with Money.")
+    debits = [p.amount for p in postings if p.direction is Direction.DEBIT]
+    credits = [p.amount for p in postings if p.direction is Direction.CREDIT]
+    return sum_money(debits, currency), sum_money(credits, currency)

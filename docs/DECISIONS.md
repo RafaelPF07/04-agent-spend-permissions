@@ -36,3 +36,9 @@ Format: number, date, status, context, decision, consequences. Add an entry for 
 - Date: open. Status: proposed.
 - Options: (a) one active mandate per agent per currency, enforced at creation; (b) newest wins; (c) all must pass.
 - Decision: Rafael to record here.
+
+## D7. Claude wrote the core modules
+- Date: 2026-12-22. Status: accepted (Rafael's choice).
+- Context: CLAUDE.md says Rafael writes `core/` unless they say otherwise. They chose "Write it all, plus study notes" in the session that produced this work.
+- Decision: Claude implemented `core/ledger.py`, `audit.py`, `idempotency.py` and `policy.py`, their extra tests, and the service changes below. `docs/STUDY_NOTES.md` exists so Rafael can learn, explain and re-implement each function.
+- Consequences: the CLAUDE.md section 13 line "All four core modules are Rafael's code" is NOT met, and nothing in this repo should claim it is.
